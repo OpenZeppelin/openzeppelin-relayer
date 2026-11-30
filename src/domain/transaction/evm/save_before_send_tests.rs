@@ -1781,6 +1781,65 @@ async fn signed_gap_filler_is_sent_as_stored() {
     assert!(h.events.lock().unwrap().signs.is_empty());
 }
 
+/// A NOOP never expires. Past the payload cap its rejected reprices stop
+/// signing: it resends its saved bytes instead.
+#[tokio::test]
+async fn noop_past_payload_cap_resends_saved_bytes_without_signing() {
+    let cap = 2 * crate::constants::MAXIMUM_TX_PAYLOADS;
+    for saved in [cap, cap + 1] {
+        let mut record = tx(TransactionStatus::Submitted);
+        let mut data = record.network_data.get_evm_transaction_data().unwrap();
+        data.to = Some(data.from.clone());
+        data.value = U256::from(0);
+        data.data = Some("0x".into());
+        let raw = signed_raw(&data, 50);
+        data.raw = Some(raw.clone());
+        record.network_data = NetworkTransactionData::Evm(data);
+        record.hashes = (1..saved).map(|i| format!("P{i}")).collect();
+        record.hashes.push("A".into());
+        let h = Harness::new(record, true, None).await;
+        h.age_payload(30).await; // Arbitrum timer due, net not due.
+        h.events.lock().unwrap().typed_error = Some(rpc_error(-32000, "intrinsic gas too low"));
+        let result = h.worker.resubmit_transaction(h.stored().await).await;
+        let after = h.stored().await;
+        assert_eq!(after.hashes.len(), cap + 1);
+        if saved == cap {
+            // The probe is rejected and the job reprices.
+            assert!(result.is_ok());
+            assert_eq!(h.events.lock().unwrap().signs.len(), 1);
+            assert_eq!(h.events.lock().unwrap().sent.len(), 2);
+        } else {
+            assert!(result.is_err());
+            assert!(h.events.lock().unwrap().signs.is_empty());
+            assert_eq!(h.events.lock().unwrap().sent, [raw]);
+        }
+    }
+
+    // Accepted bytes past the cap are resent too: a node may have dropped them.
+    let mut record = tx(TransactionStatus::Submitted);
+    let mut data = record.network_data.get_evm_transaction_data().unwrap();
+    data.to = Some(data.from.clone());
+    data.value = U256::from(0);
+    data.data = Some("0x".into());
+    let raw = signed_raw(&data, 50);
+    data.raw = Some(raw.clone());
+    record.network_data = NetworkTransactionData::Evm(data);
+    record.hashes = (0..=cap).map(|i| format!("P{i}")).collect();
+    let h = Harness::new(record, true, None).await;
+    let priced = h.stored().await.priced_at.unwrap();
+    let sent = chrono::DateTime::parse_from_rfc3339(&priced).unwrap() + Duration::seconds(1);
+    h.patch(TransactionUpdateRequest {
+        sent_at: Some(sent.to_rfc3339()),
+        ..Default::default()
+    })
+    .await;
+    h.age_payload(30).await;
+    let result = h.worker.resubmit_transaction(h.stored().await).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(h.events.lock().unwrap().signs.is_empty());
+    assert_eq!(h.events.lock().unwrap().sent, [raw]);
+}
+
 /// An unsent successor at nonce 8, old enough for the Arbitrum chain link.
 async fn add_arbitrum_successor(h: &Harness) {
     use crate::repositories::TransactionCounterTrait;

@@ -1,7 +1,7 @@
 use crate::constants::{
     ARBITRUM_GAS_LIMIT, ARBITRUM_TIME_TO_RESUBMIT, DEFAULT_GAS_LIMIT, DEFAULT_TRANSACTION_SPEED,
     DEFAULT_TX_VALID_TIMESPAN, EVM_MIN_AGE_FOR_RESUBMIT_SECONDS, MAXIMUM_NOOP_RETRY_ATTEMPTS,
-    MAXIMUM_TX_ATTEMPTS,
+    MAXIMUM_TX_ATTEMPTS, MAXIMUM_TX_PAYLOADS,
 };
 use crate::domain::get_age_since_created;
 use crate::models::EvmNetwork;
@@ -109,9 +109,11 @@ pub fn stored_payload_matches(evm_data: &EvmTransactionData) -> bool {
         && *envelope.input() == input
 }
 
-/// Checks if a transaction has too many attempts
+/// Checks if a transaction has too many attempts: accepted sends, or saved
+/// payloads, which also count the reprices that nodes rejected.
 pub fn too_many_attempts(tx: &TransactionRepoModel) -> bool {
     tx.metadata.as_ref().map_or(0, |m| m.accepted_sends) > MAXIMUM_TX_ATTEMPTS as u64
+        || tx.hashes.len() > MAXIMUM_TX_PAYLOADS
 }
 
 /// Checks if a transaction has too many NOOP attempts
@@ -732,6 +734,13 @@ mod tests {
 
         // Test with too many attempts
         tx.metadata.as_mut().unwrap().accepted_sends += 1;
+        assert!(too_many_attempts(&tx));
+
+        // Rejected reprices: few accepted sends, many saved payloads
+        tx.metadata.as_mut().unwrap().accepted_sends = 1;
+        tx.hashes = (0..MAXIMUM_TX_PAYLOADS).map(|i| format!("0x{i}")).collect();
+        assert!(!too_many_attempts(&tx));
+        tx.hashes.push("0xlast".to_string());
         assert!(too_many_attempts(&tx));
     }
 

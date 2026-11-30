@@ -14,7 +14,8 @@ use crate::{
     constants::{
         matches_known_transaction, ALREADY_SUBMITTED_PATTERNS, DEFAULT_EVM_GAS_LIMIT_ESTIMATION,
         DEFAULT_EVM_STATUS_CHECK_RETRY_DELAY_SECONDS, EVM_MIN_AGE_FOR_RESUBMIT_SECONDS,
-        GAS_LIMIT_BUFFER_MULTIPLIER, MAX_NONCE_TOO_HIGH_RETRIES, NONCE_TOO_HIGH_PATTERNS,
+        GAS_LIMIT_BUFFER_MULTIPLIER, MAXIMUM_TX_PAYLOADS, MAX_NONCE_TOO_HIGH_RETRIES,
+        NONCE_TOO_HIGH_PATTERNS,
     },
     domain::{
         evm::{has_signed_payload, is_noop, is_reprice_net_due, is_unsent, timestamp_not_before},
@@ -1491,6 +1492,15 @@ where
             } else {
                 Ok(tx)
             };
+        }
+
+        // A NOOP never expires, so nothing else bounds its rejected reprices.
+        // Past the cap it resends its saved bytes, accepted or not, since a
+        // node may have dropped them. The doubled cap leaves room for the
+        // payloads of the transaction it replaced.
+        if signed && is_noop(&evm_data) && tx.hashes.len() > 2 * MAXIMUM_TX_PAYLOADS {
+            let (tx, outcome) = self.send_stored_payload(tx).await?;
+            return outcome.finish(tx);
         }
 
         let mut probed = false;

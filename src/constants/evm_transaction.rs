@@ -22,6 +22,9 @@ pub const MIN_BUMP_FACTOR: f64 = 1.1;
 
 // Maximum number of transaction attempts before considering a NOOP
 pub const MAXIMUM_TX_ATTEMPTS: usize = 50;
+// Maximum number of saved payloads before a rollup transaction becomes a NOOP.
+// Rejected reprices save payloads that no node accepted; this caps them.
+pub const MAXIMUM_TX_PAYLOADS: usize = 150;
 // Maximum number of NOOP transactions to attempt
 pub const MAXIMUM_NOOP_RETRY_ATTEMPTS: u32 = 50;
 
