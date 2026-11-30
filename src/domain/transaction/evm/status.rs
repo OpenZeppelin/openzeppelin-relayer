@@ -17,8 +17,9 @@ use super::super::common::is_active_nonce_status;
 use super::EvmRelayerTransaction;
 use super::{
     ensure_status_one_of, evm_transaction::TX_NONCE_RECONCILE_TRIGGER, get_age_since_priced,
-    has_enough_confirmations, has_signed_payload, is_noop, is_too_early_to_resubmit,
-    is_transaction_valid, is_unsent, make_noop, too_many_attempts, too_many_noop_attempts,
+    get_age_since_status_change, has_enough_confirmations, has_signed_payload, is_noop,
+    is_too_early_to_resubmit, is_transaction_valid, is_unsent, make_noop, too_many_attempts,
+    too_many_noop_attempts,
 };
 use crate::constants::{
     get_evm_min_age_for_hash_recovery, get_evm_nonce_used_failure_max_age,
@@ -1891,8 +1892,16 @@ where
             return Ok(false);
         }
 
-        // Only try if transaction has been stuck for a while
-        let age = get_age_since_priced(tx)?;
+        // Only try if transaction has been stuck for a while. Each reprice moves
+        // priced_at, so while the current payload is unsent, wait from the last
+        // accepted send instead, or from creation when no send was recorded: on
+        // Arbitrum a reprice every 20 s would otherwise keep the older accepted
+        // payload from ever being checked.
+        let age = if is_unsent(tx)? {
+            get_age_since_status_change(tx)?
+        } else {
+            get_age_since_priced(tx)?
+        };
         let min_age_for_recovery = get_evm_min_age_for_hash_recovery();
 
         if age < min_age_for_recovery {

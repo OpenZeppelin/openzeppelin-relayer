@@ -1915,6 +1915,61 @@ async fn noop_past_payload_cap_resends_saved_bytes_without_signing() {
     assert_eq!(h.events.lock().unwrap().sent, [raw]);
 }
 
+/// A was accepted, then each Arbitrum reprice was rejected. The reprices keep
+/// moving priced_at; recovery still waits only from A's send and finds A.
+#[tokio::test]
+async fn rejected_reprices_do_not_starve_recovery_of_accepted_payload() {
+    let mut record = tx(TransactionStatus::Submitted);
+    let mut data = record.network_data.get_evm_transaction_data().unwrap();
+    data.hash = Some("H2".into());
+    record.network_data = NetworkTransactionData::Evm(data);
+    record.hashes = vec!["A".into(), "H1".into(), "H2".into()];
+    record.sent_at = Some((Utc::now() - Duration::minutes(5)).to_rfc3339());
+    record.priced_at = Some((Utc::now() - Duration::seconds(10)).to_rfc3339());
+    let h = Harness::new(record, true, None).await;
+    h.events.lock().unwrap().receipt_for = Some("A");
+    h.cycle().await;
+    let after = h.stored().await;
+    assert!(
+        matches!(
+            after.status,
+            TransactionStatus::Mined | TransactionStatus::Confirmed
+        ),
+        "{:?}",
+        after.status
+    );
+    let data = after.network_data.get_evm_transaction_data().unwrap();
+    assert_eq!(data.hash.as_deref(), Some("A"));
+}
+
+/// A mined, but the write after its send was lost, so no send was recorded.
+/// Rejected reprices of B keep moving priced_at; recovery waits from creation.
+#[tokio::test]
+async fn rejected_reprices_do_not_starve_recovery_without_recorded_send() {
+    let mut record = tx(TransactionStatus::Submitted);
+    let mut data = record.network_data.get_evm_transaction_data().unwrap();
+    data.hash = Some("B".into());
+    record.network_data = NetworkTransactionData::Evm(data);
+    record.hashes = vec!["A".into(), "B".into()];
+    record.sent_at = None;
+    record.created_at = (Utc::now() - Duration::minutes(5)).to_rfc3339();
+    record.priced_at = Some((Utc::now() - Duration::seconds(10)).to_rfc3339());
+    let h = Harness::new(record, true, None).await;
+    h.events.lock().unwrap().receipt_for = Some("A");
+    h.cycle().await;
+    let after = h.stored().await;
+    assert!(
+        matches!(
+            after.status,
+            TransactionStatus::Mined | TransactionStatus::Confirmed
+        ),
+        "{:?}",
+        after.status
+    );
+    let data = after.network_data.get_evm_transaction_data().unwrap();
+    assert_eq!(data.hash.as_deref(), Some("A"));
+}
+
 /// An unsent successor at nonce 8, old enough for the Arbitrum chain link.
 async fn add_arbitrum_successor(h: &Harness) {
     use crate::repositories::TransactionCounterTrait;
