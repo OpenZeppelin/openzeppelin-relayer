@@ -231,11 +231,10 @@ where
                 let error_kind = Self::classify_submission_error(&e);
 
                 match (&tx.status, &error_kind) {
-                    // AlreadyKnown / ReplacementUnderpriced (any status):
-                    // A saved payload can already be in the mempool. Receipt checks
-                    // determine which payload mined. These errors do not raise the count.
-                    (_, SubmissionErrorKind::AlreadyKnown)
-                    | (_, SubmissionErrorKind::ReplacementUnderpriced) => {
+                    // AlreadyKnown (any status): the saved payload is already in the
+                    // mempool. Receipt checks determine which payload mined. This
+                    // does not raise the count.
+                    (_, SubmissionErrorKind::AlreadyKnown) => {
                         warn!(
                             tx_id = %tx.id,
                             error = %e,
@@ -243,6 +242,17 @@ where
                             "transaction appears to be already submitted based on RPC error - treating as success"
                         );
                         false
+                    }
+                    // ReplacementUnderpriced (any status): another payload holds the
+                    // nonce and the node refused these bytes. They stay unsent, so
+                    // the caller reprices; receipt checks still find the other payload.
+                    (_, SubmissionErrorKind::ReplacementUnderpriced) => {
+                        warn!(
+                            tx_id = %tx.id,
+                            error = %e,
+                            "node refused stored bytes as an underpriced replacement"
+                        );
+                        return Ok((tx, StoredSendOutcome::Rejected(e)));
                     }
                     // NonceTooLow (any status): the nonce was consumed, but we don't know
                     // by whom — could be our tx (retry after crash) or a different tx
@@ -1618,8 +1628,7 @@ where
 
                 match &error_kind {
                     // The prior payload can be in the mempool. Its hash is saved.
-                    SubmissionErrorKind::AlreadyKnown
-                    | SubmissionErrorKind::ReplacementUnderpriced => {
+                    SubmissionErrorKind::AlreadyKnown => {
                         warn!(
                             tx_id = %tx.id,
                             error = %e,
@@ -1627,6 +1636,17 @@ where
                             "resubmission indicates transaction already in mempool/mined"
                         );
                         false
+                    }
+                    // The node refused the new bytes; another payload holds the
+                    // nonce. Record no send, so they stay unsent and a later check
+                    // reprices. Receipt checks still find the other payload.
+                    SubmissionErrorKind::ReplacementUnderpriced => {
+                        warn!(
+                            tx_id = %tx.id,
+                            error = %e,
+                            "node refused repriced bytes as an underpriced replacement"
+                        );
+                        return Ok(tx);
                     }
                     // NonceTooLow: nonce was consumed (possibly externally).
                     // Schedule nonce recovery and treat as already submitted — the

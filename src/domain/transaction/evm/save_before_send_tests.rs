@@ -901,11 +901,7 @@ async fn sixty_failed_saves_and_one_accepted_send_do_not_trip_valve() {
 async fn accepted_count_grows_only_on_ok_and_hashes_stay_unique() {
     let h = Harness::new(tx(TransactionStatus::Submitted), false, None).await;
     h.events.lock().unwrap().same_signature = true;
-    for message in [
-        None,
-        Some("already known"),
-        Some("replacement transaction underpriced"),
-    ] {
+    for message in [None, Some("already known")] {
         h.age_payload(10000).await;
         h.events.lock().unwrap().error = message;
         h.worker
@@ -1265,11 +1261,7 @@ async fn due_node_rejection_reprices_in_same_job_using_released_version() {
 
 #[tokio::test]
 async fn due_accepted_or_known_probe_records_send_without_signing() {
-    for error in [
-        None,
-        Some(rpc_error(-32000, "already known")),
-        Some(rpc_error(-32603, "replacement transaction underpriced")),
-    ] {
+    for error in [None, Some(rpc_error(-32000, "already known"))] {
         let h = Harness::new(tx(TransactionStatus::Submitted), false, None).await;
         h.age_payload(200).await;
         let before = h.stored().await;
@@ -1283,6 +1275,68 @@ async fn due_accepted_or_known_probe_records_send_without_signing() {
         assert!(h.events.lock().unwrap().signs.is_empty());
         assert_eq!(h.events.lock().unwrap().sent, [vec![0]]);
     }
+}
+
+fn underpriced() -> Option<ProviderError> {
+    Some(rpc_error(-32000, "replacement transaction underpriced"))
+}
+
+/// The node refused stored bytes: no send is recorded and no successor is
+/// linked. The next due job reprices.
+#[tokio::test]
+async fn underpriced_stored_bytes_stay_unsent_and_reprice() {
+    let mut record = tx(TransactionStatus::Submitted);
+    // A was accepted; B (the stored bytes) was saved later and never accepted.
+    record.sent_at = Some((Utc::now() - Duration::seconds(70)).to_rfc3339());
+    record.priced_at = Some((Utc::now() - Duration::seconds(60)).to_rfc3339());
+    let h = Harness::new(record, true, None).await;
+    add_arbitrum_successor(&h).await;
+    let before = h.stored().await;
+    h.events.lock().unwrap().typed_error = underpriced();
+    assert!(h.worker.submit_transaction(before.clone()).await.is_err());
+    let after = h.stored().await;
+    assert_eq!(after.sent_at, before.sent_at);
+    assert!(is_unsent(&after).unwrap());
+    assert_eq!(after.metadata.unwrap_or_default().accepted_sends, 0);
+    assert!(
+        h.events.lock().unwrap().jobs.is_empty(),
+        "no successor link"
+    );
+    assert_eq!(h.events.lock().unwrap().sent, [vec![0]]);
+    // The Arbitrum timer is due: the probe is refused again and the job reprices.
+    h.events.lock().unwrap().typed_error = underpriced();
+    h.run_job(TransactionCommand::Resubmit).await;
+    assert_eq!(h.events.lock().unwrap().signs, [vec![1]]);
+    assert_eq!(h.stored().await.hashes, ["A", "H1"]);
+}
+
+/// The node refused repriced bytes: no send is recorded and no successor is
+/// linked. The next due job reprices again.
+#[tokio::test]
+async fn underpriced_repriced_bytes_stay_unsent_and_reprice() {
+    let mut record = tx(TransactionStatus::Submitted);
+    // A was accepted long ago: the resubmit reprices.
+    record.sent_at = Some((Utc::now() - Duration::minutes(59)).to_rfc3339());
+    let h = Harness::new(record, true, None).await;
+    add_arbitrum_successor(&h).await;
+    let before = h.stored().await;
+    h.events.lock().unwrap().typed_error = underpriced();
+    h.worker.resubmit_transaction(before.clone()).await.unwrap();
+    let after = h.stored().await;
+    assert_eq!(after.hashes, ["A", "H1"]);
+    assert_eq!(after.sent_at, before.sent_at);
+    assert!(is_unsent(&after).unwrap());
+    assert_eq!(after.metadata.unwrap_or_default().accepted_sends, 0);
+    assert!(
+        h.events.lock().unwrap().jobs.is_empty(),
+        "no successor link"
+    );
+    // Once the timer is due, the probe of H1 is refused again and the job reprices.
+    h.age_payload(30).await;
+    h.events.lock().unwrap().typed_error = underpriced();
+    h.run_job(TransactionCommand::Resubmit).await;
+    assert_eq!(h.events.lock().unwrap().signs, [vec![1], vec![2]]);
+    assert_eq!(h.stored().await.hashes, ["A", "H1", "H2"]);
 }
 
 #[tokio::test]
