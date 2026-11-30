@@ -1525,7 +1525,12 @@ where
             } else {
                 let (released, outcome) = self.send_stored_payload(tx).await?;
                 match outcome {
-                    StoredSendOutcome::Rejected(_) => {
+                    StoredSendOutcome::Rejected(e) => {
+                        warn!(
+                            tx_id = %released.id,
+                            error = %e,
+                            "node rejected stored bytes, repricing"
+                        );
                         probed = true;
                         released
                     }
