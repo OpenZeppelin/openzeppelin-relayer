@@ -260,9 +260,11 @@ See [API Reference](./api) for full details and examples.
 
 ### 3. Transaction Broadcasting
 
-- Submit to network via RPC endpoints
+- Save the signed transaction, then submit it to the network via RPC endpoints
 - Handle RPC failures with automatic retries
 - Switch to backup RPC endpoints if needed
+
+The `submitted` status means the relayer has saved the signed transaction and released it for broadcast. It does not mean a node has accepted it. The `sent_at` field marks when a node last accepted the transaction. It can be absent while the transaction is `submitted`, for example when every send so far has failed.
 
 ### 4. Transaction Monitoring
 
@@ -275,6 +277,13 @@ See [API Reference](./api) for full details and examples.
 - Wait for required number of confirmations
 - Mark transaction as confirmed or failed
 - Clean up resources
+
+### Upgrading
+
+This release changes how EVM transactions are saved before they are sent. Older instances cannot read these records correctly.
+
+- Stop all old instances before you start new ones. A rolling deploy is not supported for this upgrade.
+- Rolling back while EVM transactions are in flight is not supported. Wait until no EVM transaction is `pending`, `sent`, `submitted` or `mined` before you roll back.
 
 ## Security Best Practices
 
