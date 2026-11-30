@@ -1847,20 +1847,34 @@ where
         self.ensure_sufficient_balance(price_params.total_cost)
             .await?;
 
-        let sig_result = self
-            .signer
-            .sign_transaction(NetworkTransactionData::Evm(
-                evm_data_with_price_params.clone(),
-            ))
-            .await?;
+        // Prepare signs a Pending record with its nonce. Save only the request:
+        // a payload signed here would never be sent, and its hash never mined.
+        let updated_tx = if old_tx.status == TransactionStatus::Pending {
+            self.cas_update(
+                &old_tx,
+                TransactionUpdateRequest {
+                    network_data: Some(NetworkTransactionData::Evm(evm_data_with_price_params)),
+                    ..Default::default()
+                },
+            )
+            .await?
+        } else {
+            let sig_result = self
+                .signer
+                .sign_transaction(NetworkTransactionData::Evm(
+                    evm_data_with_price_params.clone(),
+                ))
+                .await?;
 
-        let final_evm_data =
-            evm_data_with_price_params.with_signed_transaction_data(sig_result.into_evm()?);
+            let final_evm_data =
+                evm_data_with_price_params.with_signed_transaction_data(sig_result.into_evm()?);
 
-        let updated_tx = self
-            .save_signed_payload(&old_tx, final_evm_data, None)
-            .await?;
-        self.send_transaction_submit_job(&updated_tx).await?;
+            let updated_tx = self
+                .save_signed_payload(&old_tx, final_evm_data, None)
+                .await?;
+            self.send_transaction_submit_job(&updated_tx).await?;
+            updated_tx
+        };
 
         // Send notification
         if let Err(e) = self.send_transaction_update_notification(&updated_tx).await {

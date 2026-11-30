@@ -935,11 +935,7 @@ fn replacement() -> NetworkTransactionRequest {
 
 #[tokio::test]
 async fn replace_saves_hash_keeps_status_and_queues_submit() {
-    for status in [
-        TransactionStatus::Pending,
-        TransactionStatus::Sent,
-        TransactionStatus::Submitted,
-    ] {
+    for status in [TransactionStatus::Sent, TransactionStatus::Submitted] {
         let h = Harness::new(tx(status.clone()), false, None).await;
         let replaced = h
             .worker
@@ -953,12 +949,37 @@ async fn replace_saves_hash_keeps_status_and_queues_submit() {
             h.events.lock().unwrap().jobs.as_slice(),
             [TransactionCommand::Submit]
         ));
-        if status != TransactionStatus::Pending {
-            h.run_job(TransactionCommand::Submit).await;
-            assert_eq!(h.events.lock().unwrap().signs.len(), 1);
-            assert_eq!(h.events.lock().unwrap().sent, [vec![1]]);
-        }
+        h.run_job(TransactionCommand::Submit).await;
+        assert_eq!(h.events.lock().unwrap().signs.len(), 1);
+        assert_eq!(h.events.lock().unwrap().sent, [vec![1]]);
     }
+}
+
+/// Prepare signs a Pending record, so a replace saves only the request.
+#[tokio::test]
+async fn replace_of_pending_saves_request_without_signing() {
+    let mut initial = tx(TransactionStatus::Pending);
+    let mut data = initial.network_data.get_evm_transaction_data().unwrap();
+    (data.nonce, data.hash, data.raw) = (None, None, None);
+    initial.network_data = NetworkTransactionData::Evm(data);
+    (initial.hashes, initial.priced_at) = (vec![], None);
+    let h = Harness::new(initial, false, None).await;
+    let replaced = h
+        .worker
+        .replace_transaction(h.stored().await, replacement())
+        .await
+        .unwrap();
+    assert_eq!(replaced.status, TransactionStatus::Pending);
+    assert!(replaced.hashes.is_empty());
+    assert!(replaced.priced_at.is_none());
+    let data = replaced.network_data.get_evm_transaction_data().unwrap();
+    assert_eq!(
+        data.to.as_deref(),
+        Some("0x0000000000000000000000000000000000000003")
+    );
+    assert!(data.raw.is_none() && data.hash.is_none());
+    let events = h.events.lock().unwrap();
+    assert!(events.signs.is_empty() && events.sent.is_empty() && events.jobs.is_empty());
 }
 
 #[tokio::test]
