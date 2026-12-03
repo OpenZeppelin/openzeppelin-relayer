@@ -8,6 +8,7 @@
 use crate::api::controllers::idempotency::{
     create_idempotent_detached, normalize_idempotency_key, transaction_request_fingerprint,
 };
+use crate::api::controllers::relayer::ensure_owned_by;
 use crate::config::ServerConfig;
 use crate::domain::{
     get_network_relayer, get_network_relayer_by_model, get_relayer_by_id, get_transaction_by_id,
@@ -375,6 +376,9 @@ impl RelayerApi {
         tracing::Span::current().record("tx_id", get_transaction_request.transaction_id.as_str());
         let transaction = get_transaction_by_id(get_transaction_request.transaction_id, state)
             .await
+            .map_err(|e| PluginError::RelayerError(e.to_string()))?;
+        // A transaction of another relayer gets the same answer as a missing one.
+        ensure_owned_by(&transaction, &request.relayer_id)
             .map_err(|e| PluginError::RelayerError(e.to_string()))?;
 
         let transaction_response: TransactionResponse = transaction.into();
@@ -899,6 +903,62 @@ mod tests {
         assert!(response.error.is_some());
         let error = response.error.unwrap();
         assert!(error.contains("Transaction with ID test not found"));
+    }
+
+    #[tokio::test]
+    async fn test_handle_get_transaction_of_other_relayer_reports_not_found() {
+        setup_test_env();
+        // The transaction "test" belongs to relayer "test".
+        let state = create_mock_app_state(
+            None,
+            Some(vec![
+                create_mock_relayer("test".to_string(), false),
+                create_mock_relayer("other".to_string(), false),
+            ]),
+            Some(vec![create_mock_signer()]),
+            Some(vec![create_mock_network()]),
+            None,
+            Some(vec![create_mock_transaction()]),
+        )
+        .await;
+        let state = web::ThinData(state);
+        let relayer_api = RelayerApi;
+
+        let request_for = |relayer_id: &str, transaction_id: &str| Request {
+            request_id: "test".to_string(),
+            relayer_id: relayer_id.to_string(),
+            method: PluginMethod::GetTransaction,
+            payload: serde_json::json!(GetTransactionRequest {
+                transaction_id: transaction_id.to_string(),
+            }),
+            http_request_id: None,
+            idempotency_key: None,
+        };
+
+        // A plugin of relayer "other" asks for relayer "test"'s transaction.
+        let foreign = relayer_api
+            .handle_request(request_for("other", "test"), &state)
+            .await;
+        assert!(foreign.result.is_none());
+        let foreign_error = foreign.error.expect("foreign transaction must be rejected");
+        assert!(foreign_error.contains("Transaction with ID test not found"));
+
+        // The answer matches a transaction that does not exist at all, so a
+        // plugin cannot tell whether another relayer owns the id.
+        let missing = relayer_api
+            .handle_request(request_for("other", "missing"), &state)
+            .await;
+        assert_eq!(
+            foreign_error,
+            missing.error.unwrap().replace("missing", "test")
+        );
+
+        // The owning relayer still reads its own transaction.
+        let own = relayer_api
+            .handle_request(request_for("test", "test"), &state)
+            .await;
+        assert!(own.error.is_none());
+        assert!(own.result.is_some());
     }
 
     #[tokio::test]
