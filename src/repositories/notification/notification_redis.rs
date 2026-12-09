@@ -497,9 +497,7 @@ mod tests {
 
     async fn setup_test_repo_with_pool_size(pool_size: usize) -> RedisNotificationRepository {
         // Use a mock Redis URL - in real integration tests, this would connect to a test Redis instance
-        let redis_url = std::env::var("REDIS_TEST_URL")
-            .or_else(|_| std::env::var("REDIS_URL"))
-            .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+        let redis_url = crate::repositories::redis_test_url();
 
         let cfg = deadpool_redis::Config::from_url(&redis_url);
         let pool = Arc::new(
@@ -517,22 +515,6 @@ mod tests {
 
         RedisNotificationRepository::new(connections, key_prefix)
             .expect("Failed to create RedisNotificationRepository")
-    }
-
-    /// Runs `$call` with a timeout. With a pool of one connection, a method that holds its
-    /// connection while asking for a second one waits forever, so a timeout means the method
-    /// nests pool acquisitions.
-    macro_rules! single_conn {
-        ($name:literal, $call:expr) => {
-            tokio::time::timeout(std::time::Duration::from_secs(5), $call)
-                .await
-                .unwrap_or_else(|_| {
-                    panic!(
-                        "{} waited for a second pool connection (nested acquisition)",
-                        $name
-                    )
-                })
-        };
     }
 
     #[tokio::test]
@@ -573,8 +555,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "Requires active Redis instance"]
     async fn test_new_repository_empty_prefix_fails() {
-        let redis_url = std::env::var("REDIS_TEST_URL")
-            .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+        let redis_url = crate::repositories::redis_test_url();
         let cfg = deadpool_redis::Config::from_url(&redis_url);
         let pool = Arc::new(
             cfg.builder()

@@ -405,9 +405,7 @@ mod tests {
     }
 
     async fn setup_test_repo_with_pool_size(pool_size: usize) -> RedisApiKeyRepository {
-        let redis_url = std::env::var("REDIS_TEST_URL")
-            .or_else(|_| std::env::var("REDIS_URL"))
-            .unwrap_or_else(|_| "redis://127.0.0.1:6379/".to_string());
+        let redis_url = crate::repositories::redis_test_url();
         let cfg = deadpool_redis::Config::from_url(&redis_url);
         let pool = Arc::new(
             cfg.builder()
@@ -424,22 +422,6 @@ mod tests {
 
         RedisApiKeyRepository::new(connections, key_prefix)
             .expect("Failed to create Redis api key repository")
-    }
-
-    /// Runs `$call` with a timeout. With a pool of one connection, a method that holds its
-    /// connection while asking for a second one waits forever, so a timeout means the method
-    /// nests pool acquisitions.
-    macro_rules! single_conn {
-        ($name:literal, $call:expr) => {
-            tokio::time::timeout(std::time::Duration::from_secs(5), $call)
-                .await
-                .unwrap_or_else(|_| {
-                    panic!(
-                        "{} waited for a second pool connection (nested acquisition)",
-                        $name
-                    )
-                })
-        };
     }
 
     #[tokio::test]

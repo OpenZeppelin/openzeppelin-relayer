@@ -3077,9 +3077,7 @@ mod tests {
     }
 
     async fn setup_test_repo_with_pool_size(pool_size: usize) -> RedisTransactionRepository {
-        let redis_url = std::env::var("REDIS_TEST_URL")
-            .or_else(|_| std::env::var("REDIS_URL"))
-            .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+        let redis_url = crate::repositories::redis_test_url();
 
         let cfg = Config::from_url(&redis_url);
         let pool = Arc::new(
@@ -3163,22 +3161,6 @@ mod tests {
             .await
             .unwrap();
         score.is_some()
-    }
-
-    /// Runs `$call` with a timeout. With a pool of one connection, a method that holds its
-    /// connection while asking for a second one waits forever, so a timeout means the method
-    /// nests pool acquisitions (see CLAUDE.md, invariant 1).
-    macro_rules! single_conn {
-        ($name:literal, $call:expr) => {
-            tokio::time::timeout(std::time::Duration::from_secs(5), $call)
-                .await
-                .unwrap_or_else(|_| {
-                    panic!(
-                        "{} waited for a second pool connection (nested acquisition)",
-                        $name
-                    )
-                })
-        };
     }
 
     #[tokio::test]
@@ -3287,9 +3269,54 @@ mod tests {
         )
         .unwrap();
 
+        single_conn!(
+            "get_by_id_on_primary",
+            repo.get_by_id_on_primary(id.clone())
+        )
+        .unwrap();
+        single_conn!(
+            "find_by_nonce_on_primary",
+            repo.find_by_nonce_on_primary(&relayer_id, 7)
+        )
+        .unwrap();
+        let version = single_conn!("get_by_id (version)", repo.get_by_id(id.clone()))
+            .unwrap()
+            .version;
+        single_conn!(
+            "partial_update_if_version",
+            repo.partial_update_if_version(
+                id.clone(),
+                version,
+                TransactionUpdateRequest {
+                    status_reason: Some("checked".to_string()),
+                    ..Default::default()
+                }
+            )
+        )
+        .unwrap();
+
+        let idempotency_key = Uuid::new_v4().to_string();
+        let record = test_idempotency_record("fingerprint", &id);
+        single_conn!(
+            "reserve_idempotency_key",
+            repo.reserve_idempotency_key(&relayer_id, &idempotency_key, &record, 60)
+        )
+        .unwrap();
+        single_conn!(
+            "get_idempotency_record",
+            repo.get_idempotency_record(&relayer_id, &idempotency_key)
+        )
+        .unwrap();
+        single_conn!(
+            "release_idempotency_key_if_unused",
+            repo.release_idempotency_key_if_unused(&relayer_id, &idempotency_key, &id)
+        )
+        .unwrap();
+
         single_conn!("delete_by_id", repo.delete_by_id(id.clone())).unwrap();
         single_conn!("delete_by_ids", repo.delete_by_ids(vec![other_id.clone()])).unwrap();
         assert_eq!(single_conn!("count (after)", repo.count()).unwrap(), 0);
+        single_conn!("drop_all_entries", repo.drop_all_entries()).unwrap();
     }
 
     #[tokio::test]
@@ -3302,8 +3329,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "Requires active Redis instance"]
     async fn test_new_repository_empty_prefix_fails() {
-        let redis_url = std::env::var("REDIS_TEST_URL")
-            .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+        let redis_url = crate::repositories::redis_test_url();
         let cfg = Config::from_url(&redis_url);
         let pool = Arc::new(
             cfg.builder()

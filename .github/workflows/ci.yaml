@@ -355,6 +355,8 @@ jobs:
         run: >
           cargo llvm-cov --locked --lib --ignore-filename-regex "src/api/routes/docs/.*_docs\.rs$"
           --lcov --output-path redis-lcov.info -- --ignored repositories:: utils::redis::
+          bootstrap::initialize_relayers:: bootstrap::config_processor::
+          domain::transaction::stellar::stellar_transaction::
       - name: Upload Redis coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
         with:

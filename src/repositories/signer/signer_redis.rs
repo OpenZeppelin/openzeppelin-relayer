@@ -483,8 +483,7 @@ mod tests {
     }
 
     async fn setup_test_repo_with_pool_size(pool_size: usize) -> RedisSignerRepository {
-        let redis_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/".to_string());
+        let redis_url = crate::repositories::redis_test_url();
         let cfg = Config::from_url(&redis_url);
         let pool = Arc::new(
             cfg.builder()
@@ -516,8 +515,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "Requires active Redis instance"]
     async fn test_new_repository_empty_prefix_fails() {
-        let redis_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/".to_string());
+        let redis_url = crate::repositories::redis_test_url();
         let cfg = Config::from_url(&redis_url);
         let pool = Arc::new(
             cfg.builder()
