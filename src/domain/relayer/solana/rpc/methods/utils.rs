@@ -1961,7 +1961,7 @@ mod tests {
 
         let transfer_ix = instruction::transfer(&payer.pubkey(), &recipient, amount);
 
-        let message = Message::new(&[transfer_ix.clone()], Some(&payer.pubkey()));
+        let message = Message::new(std::slice::from_ref(&transfer_ix), Some(&payer.pubkey()));
 
         let compiled_instruction = &message.instructions[0];
 
@@ -2055,7 +2055,7 @@ mod tests {
         .unwrap();
 
         let message = Message::new_with_blockhash(
-            &[transfer_ix.clone()],
+            std::slice::from_ref(&transfer_ix),
             Some(&payer.pubkey()),
             &Hash::new_unique(),
         );

@@ -682,8 +682,7 @@ mod tests {
     }
 
     // Tests for constants
-    #[test]
-    fn test_lock_ttl_is_reasonable() {
+    const _: () = {
         // Lock TTL should be at least 60 seconds to handle slow initializations
         assert!(
             BOOTSTRAP_LOCK_TTL_SECS >= 60,
@@ -694,10 +693,9 @@ mod tests {
             BOOTSTRAP_LOCK_TTL_SECS <= 600,
             "Lock TTL should not exceed 10 minutes"
         );
-    }
+    };
 
-    #[test]
-    fn test_staleness_threshold_is_reasonable() {
+    const _: () = {
         // Staleness threshold should be at least 60 seconds
         assert!(
             INIT_STALENESS_THRESHOLD_SECS >= 60,
@@ -708,19 +706,17 @@ mod tests {
             INIT_STALENESS_THRESHOLD_SECS <= 3600,
             "Staleness threshold should not exceed 1 hour"
         );
-    }
+    };
 
-    #[test]
-    fn test_wait_max_duration_exceeds_lock_ttl() {
+    const _: () = {
         // Wait duration should be longer than lock TTL to handle edge cases
         assert!(
             LOCK_WAIT_MAX_SECS > BOOTSTRAP_LOCK_TTL_SECS,
             "Wait duration should exceed lock TTL"
         );
-    }
+    };
 
-    #[test]
-    fn test_poll_interval_is_reasonable() {
+    const _: () = {
         // Poll interval should be at least 100ms to avoid excessive polling
         assert!(
             LOCK_POLL_INTERVAL_MS >= 100,
@@ -731,7 +727,7 @@ mod tests {
             LOCK_POLL_INTERVAL_MS <= 5000,
             "Poll interval should not exceed 5 seconds"
         );
-    }
+    };
 
     // Tests for get_relayer_ids_to_initialize edge cases
     #[test]

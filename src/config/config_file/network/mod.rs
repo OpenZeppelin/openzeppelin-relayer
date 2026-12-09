@@ -498,7 +498,7 @@ mod tests {
 
     #[test]
     fn test_all_network_types_in_collection() {
-        let configs = vec![
+        let configs = [
             create_evm_network_wrapped("test-evm"),
             create_solana_network_wrapped("test-solana"),
             create_stellar_network_wrapped("test-stellar"),
@@ -512,7 +512,7 @@ mod tests {
 
     #[test]
     fn test_network_names_uniqueness() {
-        let configs = vec![
+        let configs = [
             create_evm_network_wrapped("test-evm"),
             create_solana_network_wrapped("test-solana"),
             create_stellar_network_wrapped("test-stellar"),

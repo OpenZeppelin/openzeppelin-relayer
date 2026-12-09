@@ -501,8 +501,8 @@ mod tests {
     // Serializes the env mutation these tests need. The Pub/Sub path fast-fails
     // on a missing PUBSUB_PROJECT_ID *before* any network/auth, so both the
     // alias-routing and unsupported-value checks stay deterministic and offline.
-    use std::sync::Mutex as StdMutex;
-    static BACKEND_ENV_LOCK: StdMutex<()> = StdMutex::new(());
+    // An async mutex because the guard is held across `.await`.
+    static BACKEND_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn dummy_redis_connections() -> Arc<RedisConnections> {
         // deadpool builds lazily, so this never opens a connection.
@@ -518,7 +518,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_queue_backend_rejects_unsupported_value() {
-        let _lock = BACKEND_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _lock = BACKEND_ENV_LOCK.lock().await;
         let prev = std::env::var("QUEUE_BACKEND").ok();
 
         std::env::set_var("QUEUE_BACKEND", "kafka-not-real");
@@ -548,7 +548,7 @@ mod tests {
     // from the dispatch — both are still recognized as valid backend selectors.
     #[tokio::test]
     async fn test_redis_and_sqs_backends_still_recognized() {
-        let _lock = BACKEND_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _lock = BACKEND_ENV_LOCK.lock().await;
         let prev = std::env::var("QUEUE_BACKEND").ok();
 
         std::env::set_var("QUEUE_BACKEND", "definitely-not-a-backend");
@@ -575,7 +575,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_queue_backend_routes_pubsub_aliases() {
-        let _lock = BACKEND_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _lock = BACKEND_ENV_LOCK.lock().await;
         let prev_backend = std::env::var("QUEUE_BACKEND").ok();
         let prev_project = std::env::var("PUBSUB_PROJECT_ID").ok();
 
@@ -610,7 +610,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_queue_backend_routes_rabbitmq() {
-        let _lock = BACKEND_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let _lock = BACKEND_ENV_LOCK.lock().await;
         let prev_backend = std::env::var("QUEUE_BACKEND").ok();
         let prev_url = std::env::var("RABBITMQ_URL").ok();
 

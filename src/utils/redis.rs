@@ -836,8 +836,10 @@ mod tests {
         let Some(past) = std::time::Instant::now().checked_sub(Duration::from_secs(120)) else {
             return;
         };
-        let mut metrics = Metrics::default();
-        metrics.created = past;
+        let metrics = Metrics {
+            created: past,
+            ..Default::default()
+        };
         assert!(
             !should_retain_connection(&metrics, Duration::from_secs(60)),
             "over-age connection should be dropped"

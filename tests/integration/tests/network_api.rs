@@ -197,7 +197,7 @@ async fn test_update_network_rpc_urls_simple_format() {
         .expect("Failed to get original network");
 
     // Update with simple string format
-    let new_rpc_urls = vec![
+    let new_rpc_urls = [
         "https://rpc1.example.com".to_string(),
         "https://rpc2.example.com".to_string(),
     ];

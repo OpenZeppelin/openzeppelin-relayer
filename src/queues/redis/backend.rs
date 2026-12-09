@@ -437,8 +437,7 @@ mod tests {
 
         // Scheduled execution
         let scheduled: Option<i64> = Some(now + 60);
-        assert!(scheduled.is_some());
-        assert!(scheduled.unwrap() > now);
+        assert!(matches!(scheduled, Some(t) if t > now));
 
         // Past timestamp should still be Some (handled by queue backend)
         let past: Option<i64> = Some(now - 10);

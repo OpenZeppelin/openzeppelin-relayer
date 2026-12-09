@@ -28,7 +28,7 @@ async fn main() -> Result<()> {
     let recipient_token_account = Pubkey::new_unique(); // Recipient's token account
 
     // Create different types of transactions for testing
-    let transactions = vec![
+    let transactions = [
         create_sol_transfer(&payer, &recipient, 1_000_000, recent_blockhash)?, // 0.001 SOL
         create_large_sol_transfer(&payer, &recipient, 1_000_000_000, recent_blockhash)?, // 1 SOL
         create_multi_instruction_tx(&payer, &recipient, recent_blockhash)?,

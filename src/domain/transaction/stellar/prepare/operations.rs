@@ -471,12 +471,9 @@ mod tests {
         assert!(result.is_err());
 
         match result.unwrap_err() {
-            TransactionError::UnderlyingProvider(provider_error) => match provider_error {
-                ProviderError::Other(msg) => {
-                    assert!(msg.contains("Simulation failed"));
-                }
-                _ => panic!("Expected UnexpectedError"),
-            },
+            TransactionError::UnderlyingProvider(ProviderError::Other(msg)) => {
+                assert!(msg.contains("Simulation failed"));
+            }
             _ => panic!("Expected UnexpectedError"),
         }
     }
@@ -496,8 +493,10 @@ mod tests {
         let stellar_data = create_test_stellar_data();
 
         // Create a policy with User fee payment strategy (gasless mode)
-        let mut policy = RelayerStellarPolicy::default();
-        policy.fee_payment_strategy = Some(StellarFeePaymentStrategy::User);
+        let policy = RelayerStellarPolicy {
+            fee_payment_strategy: Some(StellarFeePaymentStrategy::User),
+            ..Default::default()
+        };
 
         let result = process_operations(
             &counter,

@@ -465,9 +465,10 @@ mod tests {
         // The lease must be secured with at least one retry before we fall back
         // to releasing the message, and the backoff must stay well under any
         // sane subscription default ack deadline.
-        assert!(ACK_EXTEND_ATTEMPTS >= 1);
         assert!(ACK_EXTEND_BACKOFF < Duration::from_secs(1));
     }
+
+    const _: () = assert!(ACK_EXTEND_ATTEMPTS >= 1);
 }
 
 // ── Gated emulator integration tests ─────────────────────────────

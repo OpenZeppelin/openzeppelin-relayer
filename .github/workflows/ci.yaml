@@ -158,7 +158,7 @@ jobs:
         run: cargo install sarif-fmt --locked
       - name: Check
         run: >
-          cargo clippy --all-features --workspace --lib --bins --no-deps --message-format=json
+          cargo clippy --all-features --workspace --all-targets --no-deps --message-format=json
           | clippy-sarif
           | tee clippy-results.sarif
           | sarif-fmt
@@ -175,7 +175,7 @@ jobs:
           sarif_file: clippy-results.sarif
           wait-for-processing: true
       - name: Report status
-        run: cargo clippy --all-features --workspace --lib --bins --no-deps -- -D warnings --allow deprecated
+        run: cargo clippy --all-features --workspace --all-targets --no-deps -- -D warnings --allow deprecated
   test-unit:
     name: Unit Tests
     if: ${{ github.event.pull_request.draft == false && needs.changed_files.outputs.changed-tests-files == 'true' }}

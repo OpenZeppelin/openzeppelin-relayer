@@ -159,7 +159,7 @@ impl TestRegistry {
         // Check which contracts are deployed
         let mut has_any_contract = false;
 
-        for (_name, address) in &config.contracts {
+        for address in config.contracts.values() {
             if !address.starts_with("0x0000000000000000") {
                 has_any_contract = true;
             }

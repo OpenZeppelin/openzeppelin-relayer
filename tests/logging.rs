@@ -85,7 +85,7 @@ fn test_setup_logging_file_mode_creates_log_file() {
     create_dir_all(temp_log_dir).expect("Failed to create log directory");
 
     // Force the lazy_static to initialize logging.
-    let _ = *INIT_LOGGING;
+    *INIT_LOGGING;
 
     // Sleep for the logger to flush.
     thread::sleep(Duration::from_millis(200));

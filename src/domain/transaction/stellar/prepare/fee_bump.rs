@@ -565,15 +565,16 @@ mod signed_xdr_tests {
 
         /// Helper to create a policy with User fee payment strategy
         fn create_user_fee_policy() -> RelayerStellarPolicy {
-            let mut policy = RelayerStellarPolicy::default();
-            policy.fee_payment_strategy = Some(StellarFeePaymentStrategy::User);
-            policy.allowed_tokens = Some(vec![StellarAllowedTokensPolicy {
-                asset: USDC_ASSET.to_string(),
-                metadata: None,
-                max_allowed_fee: None,
-                swap_config: None,
-            }]);
-            policy
+            RelayerStellarPolicy {
+                fee_payment_strategy: Some(StellarFeePaymentStrategy::User),
+                allowed_tokens: Some(vec![StellarAllowedTokensPolicy {
+                    asset: USDC_ASSET.to_string(),
+                    metadata: None,
+                    max_allowed_fee: None,
+                    swap_config: None,
+                }]),
+                ..Default::default()
+            }
         }
 
         /// Helper to create a signed XDR with fee payment operation
@@ -1046,8 +1047,10 @@ mod signed_xdr_tests {
             });
 
             // Use Relayer fee payment strategy (default)
-            let mut policy = RelayerStellarPolicy::default();
-            policy.fee_payment_strategy = Some(StellarFeePaymentStrategy::Relayer);
+            let policy = RelayerStellarPolicy {
+                fee_payment_strategy: Some(StellarFeePaymentStrategy::Relayer),
+                ..Default::default()
+            };
 
             // Create simple XDR without fee payment operation
             let source_pk = PublicKey::from_string(user_account).unwrap();
