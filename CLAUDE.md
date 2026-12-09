@@ -14,7 +14,7 @@ Human-facing docs: `README.md`, `CONTRIBUTING.md`, `tests/integration/README.md`
 | Fast verify before every PR (fmt, clippy on all targets, tests compile) | `cargo make verify` |
 | Run all unit tests (parallel, about 1 minute; what CI runs) | `cargo nextest run --lib` |
 | Run unit tests for one module | `cargo nextest run --lib domain::transaction::evm` |
-| Run one test | `cargo test --lib test_name -- --exact --nocapture` |
+| Run one test | `cargo test --lib test_name -- --nocapture` (substring match on the full path) |
 | Redis-backed tests (starts a Redis container on 6379) | `cargo make test-redis` |
 | Property tests | `cargo test --test properties` |
 | Integration tests (Anvil, Docker) | see `tests/integration/README.md` |

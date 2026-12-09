@@ -77,10 +77,23 @@ set -euo pipefail
 container=relayer-test-redis
 if ! nc -z 127.0.0.1 6379 2> /dev/null; then
     docker run -d --rm --name "$container" -p 6379:6379 redis:7 > /dev/null
-    trap 'docker stop "$container" > /dev/null' EXIT
-    until docker exec "$container" redis-cli ping > /dev/null 2>&1; do sleep 0.2; done
+    trap 'docker stop "$container" > /dev/null 2>&1 || true' EXIT
+    for _ in $(seq 1 50); do
+        docker exec "$container" redis-cli ping > /dev/null 2>&1 && break
+        sleep 0.2
+    done
+    if ! docker exec "$container" redis-cli ping > /dev/null 2>&1; then
+        echo "Redis container did not become ready within 10s:" >&2
+        docker logs "$container" >&2 || true
+        exit 1
+    fi
 fi
 
+# Some tests read REDIS_TEST_URL first, so point both at the Redis prepared above.
 export REDIS_URL=redis://127.0.0.1:6379/
-cargo test --lib --locked -- --ignored repositories:: utils::redis::
+export REDIS_TEST_URL="$REDIS_URL"
+# Same selection as the Redis Tests job in .github/workflows/ci.yaml.
+cargo test --lib --locked -- --ignored repositories:: utils::redis:: \
+    bootstrap::initialize_relayers:: bootstrap::config_processor:: \
+    domain::transaction::stellar::stellar_transaction::
 '''
