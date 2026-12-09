@@ -401,13 +401,18 @@ mod tests {
     }
 
     async fn setup_test_repo() -> RedisApiKeyRepository {
-        let redis_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/".to_string());
+        setup_test_repo_with_pool_size(16).await
+    }
+
+    async fn setup_test_repo_with_pool_size(pool_size: usize) -> RedisApiKeyRepository {
+        let redis_url = std::env::var("REDIS_TEST_URL")
+            .or_else(|_| std::env::var("REDIS_URL"))
+            .unwrap_or_else(|_| "redis://127.0.0.1:6379/".to_string());
         let cfg = deadpool_redis::Config::from_url(&redis_url);
         let pool = Arc::new(
             cfg.builder()
                 .expect("Failed to create pool builder")
-                .max_size(16)
+                .max_size(pool_size)
                 .runtime(deadpool_redis::Runtime::Tokio1)
                 .build()
                 .expect("Failed to build Redis pool"),
@@ -419,6 +424,42 @@ mod tests {
 
         RedisApiKeyRepository::new(connections, key_prefix)
             .expect("Failed to create Redis api key repository")
+    }
+
+    /// Runs `$call` with a timeout. With a pool of one connection, a method that holds its
+    /// connection while asking for a second one waits forever, so a timeout means the method
+    /// nests pool acquisitions.
+    macro_rules! single_conn {
+        ($name:literal, $call:expr) => {
+            tokio::time::timeout(std::time::Duration::from_secs(5), $call)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{} waited for a second pool connection (nested acquisition)",
+                        $name
+                    )
+                })
+        };
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_methods_work_with_single_connection_pool() {
+        let repo = setup_test_repo_with_pool_size(1).await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let query = || PaginationQuery {
+            page: 1,
+            per_page: 10,
+        };
+
+        single_conn!("create", repo.create(create_test_api_key(&id))).unwrap();
+        single_conn!("get_by_id", repo.get_by_id(&id)).unwrap();
+        single_conn!("list_paginated", repo.list_paginated(query())).unwrap();
+        single_conn!("count", repo.count()).unwrap();
+        single_conn!("has_entries", repo.has_entries()).unwrap();
+        single_conn!("list_permissions", repo.list_permissions(&id)).unwrap();
+        single_conn!("delete_by_id", repo.delete_by_id(&id)).unwrap();
+        single_conn!("drop_all_entries", repo.drop_all_entries()).unwrap();
     }
 
     #[tokio::test]
@@ -469,12 +510,15 @@ mod tests {
         let repo = setup_test_repo().await;
         let api_key = create_test_api_key("test-api-key");
 
-        let json = repo
-            .serialize_entity(&api_key, |a| &a.id, "apikey")
-            .unwrap();
-        let deserialized: ApiKeyRepoModel = repo
-            .deserialize_entity(&json, &api_key.id, "apikey")
-            .unwrap();
+        // Encrypted fields bind to the storage key, so serde needs the same context as create().
+        let deserialized: ApiKeyRepoModel =
+            EncryptionContext::with_aad_sync(repo.api_key_key(&api_key.id), || {
+                let json = repo
+                    .serialize_entity(&api_key, |a| &a.id, "apikey")
+                    .unwrap();
+                repo.deserialize_entity(&json, &api_key.id, "apikey")
+                    .unwrap()
+            });
 
         assert_eq!(api_key.id, deserialized.id);
         assert_eq!(api_key.value, deserialized.value);

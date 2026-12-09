@@ -223,38 +223,19 @@ jobs:
           components: llvm-tools-preview
       - name: Get cache-hit output
         run: 'echo "Cache hit >>>>>: ${{ steps.init.outputs.cache-hit }}"'
-      - name: Install cargo hack and cargo-llvm-cov
+      - name: Install cargo-llvm-cov and cargo-nextest
         uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29  # v2.87.21
         with:
-          tool: cargo-hack,cargo-llvm-cov
-      - name: Run Developer Tests (excluding AI) and Generate Coverage Report
+          tool: cargo-llvm-cov,cargo-nextest
+      # nextest runs each test in its own process, so tests that change env vars or global
+      # state cannot affect each other and the suite can run in parallel.
+      - name: Run Developer Tests and Generate Coverage Report
         id: dev_coverage
         timeout-minutes: 45
-        env:
-          LLVM_PROFILE_FILE: dev-%p-%m.profraw
-          RUSTFLAGS: -Cinstrument-coverage
-          RUST_TEST_THREADS: 1
         run: |
-          cargo hack llvm-cov --locked --lib --ignore-filename-regex "(src/api/routes/docs/.*_docs\.rs$|src/repositories/.*/.*_redis\.rs$)" --lcov --output-path dev-lcov.info --tests -- --skip ai_
-      - name: Run AI Tests and Generate Coverage Report
-        id: ai_coverage
-        timeout-minutes: 45
-        env:
-          LLVM_PROFILE_FILE: ai-%p-%m.profraw
-          RUSTFLAGS: -Cinstrument-coverage
-          RUST_TEST_THREADS: 1
-        run: |
-          cargo hack llvm-cov --locked --lib --ignore-filename-regex "(src/api/routes/docs/.*_docs\.rs$|src/repositories/.*/.*_redis\.rs$)" --lcov --output-path ai-lcov.info --tests -- ai_
+          cargo llvm-cov nextest --locked --lib --tests --profile ci --ignore-filename-regex "src/api/routes/docs/.*_docs\.rs$" --lcov --output-path dev-lcov.info
 
       # Upload coverage reports
-      - name: Upload AI Coverage to Codecov
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          name: ai-coverage
-          files: ai-lcov.info
-          flags: ai
-          fail_ci_if_error: true
       - name: Upload Developer Coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
         with:
@@ -320,7 +301,7 @@ jobs:
           RUSTFLAGS: -Cinstrument-coverage
           RUST_TEST_THREADS: 1
           CARGO_PROFILE_DEV_DEBUG: 1
-        run: cargo hack llvm-cov --locked --ignore-filename-regex "(src/api/routes/docs/.*_docs\.rs$|src/repositories/.*/.*_redis\.rs$)" --lcov --output-path properties-lcov.info --test properties
+        run: cargo hack llvm-cov --locked --ignore-filename-regex "src/api/routes/docs/.*_docs\.rs$" --lcov --output-path properties-lcov.info --test properties
       - name: Upload Properties Coverage to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
         with:
@@ -328,6 +309,59 @@ jobs:
           name: properties-coverage
           files: properties-lcov.info
           flags: properties
+          fail_ci_if_error: true
+  test-redis:
+    name: Redis Tests
+    if: ${{ github.event.pull_request.draft == false && needs.changed_files.outputs.changed-tests-files == 'true' }}
+    permissions:
+      contents: read
+    needs:
+      - changed_files
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1  # v2.21.1
+        with:
+          egress-policy: audit
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Prepare
+        id: init
+        uses: ./.github/actions/prepare
+        with:
+          components: llvm-tools-preview
+      - name: Get cache-hit output
+        run: 'echo "Cache hit >>>>>: ${{ steps.init.outputs.cache-hit }}"'
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29  # v2.87.21
+        with:
+          tool: cargo-llvm-cov
+      # These tests are marked ignore so that `cargo test` works without Redis. Run them here
+      # against a real instance. Locally: `cargo make test-redis`.
+      - name: Run Redis-backed tests and generate coverage report
+        timeout-minutes: 30
+        env:
+          REDIS_URL: redis://127.0.0.1:6379/
+        run: >
+          cargo llvm-cov --locked --lib --ignore-filename-regex "src/api/routes/docs/.*_docs\.rs$"
+          --lcov --output-path redis-lcov.info -- --ignored repositories:: utils::redis::
+      - name: Upload Redis coverage to Codecov
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5  # v7.1.1
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          name: redis-coverage
+          files: redis-lcov.info
+          flags: redis
           fail_ci_if_error: true
   docker-scan:
     runs-on: ubuntu-latest

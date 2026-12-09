@@ -1520,6 +1520,9 @@ impl Repository<TransactionRepoModel, String> for RedisTransactionRepository {
         pipe.exec_async(&mut conn)
             .await
             .map_err(|e| self.map_redis_error(e, "create_transaction"))?;
+        // Release the connection: update_indexes takes its own, and holding this one while it
+        // waits deadlocks when the pool is exhausted.
+        drop(conn);
 
         // Update indexes separately to handle partial failures gracefully
         if let Err(e) = self.update_indexes(&entity, None, true).await {
@@ -1701,6 +1704,8 @@ impl Repository<TransactionRepoModel, String> for RedisTransactionRepository {
             .set(&key, value)
             .await
             .map_err(|e| self.map_redis_error(e, "update_transaction"))?;
+        // Release the connection before update_indexes takes its own (see create).
+        drop(conn);
 
         // Update indexes
         self.update_indexes(&entity, Some(&old_tx), true).await?;
@@ -1735,6 +1740,8 @@ impl Repository<TransactionRepoModel, String> for RedisTransactionRepository {
         pipe.exec_async(&mut conn)
             .await
             .map_err(|e| self.map_redis_error(e, "delete_transaction"))?;
+        // Release the connection before remove_all_indexes takes its own (see create).
+        drop(conn);
 
         // Remove indexes (log errors but don't fail the delete)
         if let Err(e) = self.remove_all_indexes(&tx).await {
@@ -2710,15 +2717,18 @@ impl TransactionRepository for RedisTransactionRepository {
         relayer_id: &str,
         statuses: &[TransactionStatus],
     ) -> Result<u64, RepositoryError> {
+        // Migrate first: ensure_status_sorted_set takes its own connection, so it must not run
+        // while this method holds one.
+        for status in statuses {
+            self.ensure_status_sorted_set(relayer_id, status).await?;
+        }
+
         let mut conn = self
             .get_connection(self.connections.reader(), "count_by_status")
             .await?;
         let mut total_count: u64 = 0;
 
         for status in statuses {
-            // Ensure sorted set is migrated
-            self.ensure_status_sorted_set(relayer_id, status).await?;
-
             let sorted_key = self.relayer_status_sorted_key(relayer_id, status);
             let count: u64 = conn
                 .zcard(&sorted_key)
@@ -3063,15 +3073,19 @@ mod tests {
     }
 
     async fn setup_test_repo() -> RedisTransactionRepository {
-        // Use a mock Redis URL - in real integration tests, this would connect to a test Redis instance
+        setup_test_repo_with_pool_size(16).await
+    }
+
+    async fn setup_test_repo_with_pool_size(pool_size: usize) -> RedisTransactionRepository {
         let redis_url = std::env::var("REDIS_TEST_URL")
+            .or_else(|_| std::env::var("REDIS_URL"))
             .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
 
         let cfg = Config::from_url(&redis_url);
         let pool = Arc::new(
             cfg.builder()
                 .expect("Failed to create pool builder")
-                .max_size(16)
+                .max_size(pool_size)
                 .runtime(Runtime::Tokio1)
                 .build()
                 .expect("Failed to build Redis pool"),
@@ -3149,6 +3163,133 @@ mod tests {
             .await
             .unwrap();
         score.is_some()
+    }
+
+    /// Runs `$call` with a timeout. With a pool of one connection, a method that holds its
+    /// connection while asking for a second one waits forever, so a timeout means the method
+    /// nests pool acquisitions (see CLAUDE.md, invariant 1).
+    macro_rules! single_conn {
+        ($name:literal, $call:expr) => {
+            tokio::time::timeout(std::time::Duration::from_secs(5), $call)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{} waited for a second pool connection (nested acquisition)",
+                        $name
+                    )
+                })
+        };
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_methods_work_with_single_connection_pool() {
+        let repo = setup_test_repo_with_pool_size(1).await;
+        let relayer_id = Uuid::new_v4().to_string();
+        let id = Uuid::new_v4().to_string();
+        let other_id = Uuid::new_v4().to_string();
+        let pending = [TransactionStatus::Pending];
+        let query = || PaginationQuery {
+            page: 1,
+            per_page: 10,
+        };
+
+        let tx = create_test_transaction_with_nonce(&id, 7, &relayer_id);
+        single_conn!("create", repo.create(tx.clone())).unwrap();
+        single_conn!(
+            "create (second)",
+            repo.create(create_test_transaction_with_nonce(
+                &other_id,
+                8,
+                &relayer_id
+            ))
+        )
+        .unwrap();
+
+        single_conn!("get_by_id", repo.get_by_id(id.clone())).unwrap();
+        single_conn!("list_all", repo.list_all()).unwrap();
+        single_conn!("list_paginated", repo.list_paginated(query())).unwrap();
+        single_conn!("count", repo.count()).unwrap();
+        single_conn!("has_entries", repo.has_entries()).unwrap();
+        single_conn!(
+            "find_by_relayer_id",
+            repo.find_by_relayer_id(&relayer_id, query())
+        )
+        .unwrap();
+        single_conn!("find_by_status", repo.find_by_status(&relayer_id, &pending)).unwrap();
+        single_conn!(
+            "find_by_status_paginated",
+            repo.find_by_status_paginated(&relayer_id, &pending, query(), true)
+        )
+        .unwrap();
+        single_conn!(
+            "find_by_status_paginated_filtered",
+            repo.find_by_status_paginated_filtered(&relayer_id, &pending, query(), false, true)
+        )
+        .unwrap();
+        single_conn!(
+            "count_by_status",
+            repo.count_by_status(&relayer_id, &pending)
+        )
+        .unwrap();
+        single_conn!("find_by_nonce", repo.find_by_nonce(&relayer_id, 7)).unwrap();
+        single_conn!(
+            "get_nonce_occupancy",
+            repo.get_nonce_occupancy(&relayer_id, 6, 9)
+        )
+        .unwrap();
+
+        single_conn!("update", repo.update(id.clone(), tx.clone())).unwrap();
+        single_conn!(
+            "update_status",
+            repo.update_status(id.clone(), TransactionStatus::Sent)
+        )
+        .unwrap();
+        single_conn!(
+            "partial_update",
+            repo.partial_update(
+                id.clone(),
+                TransactionUpdateRequest {
+                    status: Some(TransactionStatus::Submitted),
+                    ..Default::default()
+                }
+            )
+        )
+        .unwrap();
+        single_conn!(
+            "update_network_data",
+            repo.update_network_data(id.clone(), tx.network_data.clone())
+        )
+        .unwrap();
+        single_conn!(
+            "set_sent_at",
+            repo.set_sent_at(id.clone(), Utc::now().to_rfc3339())
+        )
+        .unwrap();
+        single_conn!(
+            "set_confirmed_at",
+            repo.set_confirmed_at(id.clone(), Utc::now().to_rfc3339())
+        )
+        .unwrap();
+        single_conn!(
+            "increment_status_check_failures",
+            repo.increment_status_check_failures(id.clone())
+        )
+        .unwrap();
+        single_conn!(
+            "reset_status_check_consecutive_failures",
+            repo.reset_status_check_consecutive_failures(id.clone())
+        )
+        .unwrap();
+        single_conn!(
+            "reconcile_stale_status_indexes",
+            repo.reconcile_stale_status_indexes(&relayer_id)
+        )
+        .unwrap();
+
+        single_conn!("delete_by_id", repo.delete_by_id(id.clone())).unwrap();
+        single_conn!("delete_by_ids", repo.delete_by_ids(vec![other_id.clone()])).unwrap();
+        assert_eq!(single_conn!("count (after)", repo.count()).unwrap(), 0);
     }
 
     #[tokio::test]

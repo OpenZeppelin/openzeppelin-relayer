@@ -389,13 +389,21 @@ mod tests {
     }
 
     async fn setup_test_repo_with_prefix(prefix: &str) -> RedisTransactionCounter {
-        let redis_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+        setup_test_repo_with_pool_size(prefix, 16).await
+    }
+
+    async fn setup_test_repo_with_pool_size(
+        prefix: &str,
+        pool_size: usize,
+    ) -> RedisTransactionCounter {
+        let redis_url = std::env::var("REDIS_TEST_URL")
+            .or_else(|_| std::env::var("REDIS_URL"))
+            .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
         let cfg = deadpool_redis::Config::from_url(&redis_url);
         let pool = Arc::new(
             cfg.builder()
                 .expect("Failed to create pool builder")
-                .max_size(16)
+                .max_size(pool_size)
                 .runtime(deadpool_redis::Runtime::Tokio1)
                 .build()
                 .expect("Failed to build Redis pool"),
@@ -404,6 +412,48 @@ mod tests {
 
         RedisTransactionCounter::new(connections, prefix.to_string())
             .expect("Failed to create Redis transaction counter")
+    }
+
+    /// Runs `$call` with a timeout. With a pool of one connection, a method that holds its
+    /// connection while asking for a second one waits forever, so a timeout means the method
+    /// nests pool acquisitions.
+    macro_rules! single_conn {
+        ($name:literal, $call:expr) => {
+            tokio::time::timeout(std::time::Duration::from_secs(5), $call)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{} waited for a second pool connection (nested acquisition)",
+                        $name
+                    )
+                })
+        };
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_methods_work_with_single_connection_pool() {
+        // Random prefix so drop_all_entries cannot touch keys of tests sharing "test_counter".
+        let prefix = format!("test_counter_single_conn:{}", Uuid::new_v4());
+        let repo = setup_test_repo_with_pool_size(&prefix, 1).await;
+        let relayer_id = Uuid::new_v4().to_string();
+        let address = "0xabc";
+
+        single_conn!("set", repo.set(&relayer_id, address, 10)).unwrap();
+        single_conn!("get", repo.get(&relayer_id, address)).unwrap();
+        single_conn!(
+            "get_and_increment",
+            repo.get_and_increment(&relayer_id, address)
+        )
+        .unwrap();
+        single_conn!("decrement", repo.decrement(&relayer_id, address)).unwrap();
+        single_conn!("sync_floor", repo.sync_floor(&relayer_id, address, 20)).unwrap();
+        single_conn!(
+            "set_if_equals",
+            repo.set_if_equals(&relayer_id, address, 20, 15)
+        )
+        .unwrap();
+        single_conn!("drop_all_entries", repo.drop_all_entries()).unwrap();
     }
 
     #[tokio::test]

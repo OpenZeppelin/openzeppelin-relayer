@@ -554,10 +554,13 @@ mod tests {
         let repo = setup_test_repo().await;
         let signer = create_local_signer("test-signer");
 
-        let serialized = repo.serialize_entity(&signer, |s| &s.id, "signer").unwrap();
-        let deserialized: SignerRepoModel = repo
-            .deserialize_entity(&serialized, &signer.id, "signer")
-            .unwrap();
+        // Encrypted fields bind to the storage key, so serde needs the same context as create().
+        let deserialized: SignerRepoModel =
+            EncryptionContext::with_aad_sync(repo.signer_key(&signer.id), || {
+                let serialized = repo.serialize_entity(&signer, |s| &s.id, "signer").unwrap();
+                repo.deserialize_entity(&serialized, &signer.id, "signer")
+                    .unwrap()
+            });
 
         assert_eq!(signer.id, deserialized.id);
         assert!(matches!(signer.config, SignerConfigStorage::Local(_)));

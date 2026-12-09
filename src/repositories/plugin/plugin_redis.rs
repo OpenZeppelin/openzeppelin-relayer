@@ -595,13 +595,18 @@ mod tests {
     }
 
     async fn setup_test_repo() -> RedisPluginRepository {
-        let redis_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/".to_string());
+        setup_test_repo_with_pool_size(16).await
+    }
+
+    async fn setup_test_repo_with_pool_size(pool_size: usize) -> RedisPluginRepository {
+        let redis_url = std::env::var("REDIS_TEST_URL")
+            .or_else(|_| std::env::var("REDIS_URL"))
+            .unwrap_or_else(|_| "redis://127.0.0.1:6379/".to_string());
         let cfg = deadpool_redis::Config::from_url(&redis_url);
         let pool = Arc::new(
             cfg.builder()
                 .expect("Failed to create pool builder")
-                .max_size(16)
+                .max_size(pool_size)
                 .runtime(deadpool_redis::Runtime::Tokio1)
                 .build()
                 .expect("Failed to build Redis pool"),
@@ -613,6 +618,63 @@ mod tests {
 
         RedisPluginRepository::new(connections, key_prefix)
             .expect("Failed to create Redis plugin repository")
+    }
+
+    /// Runs `$call` with a timeout. With a pool of one connection, a method that holds its
+    /// connection while asking for a second one waits forever, so a timeout means the method
+    /// nests pool acquisitions.
+    macro_rules! single_conn {
+        ($name:literal, $call:expr) => {
+            tokio::time::timeout(std::time::Duration::from_secs(5), $call)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{} waited for a second pool connection (nested acquisition)",
+                        $name
+                    )
+                })
+        };
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_methods_work_with_single_connection_pool() {
+        let repo = setup_test_repo_with_pool_size(1).await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let query = || PaginationQuery {
+            page: 1,
+            per_page: 10,
+        };
+
+        single_conn!("add", repo.add(create_test_plugin(&id, "/plugin.js"))).unwrap();
+        single_conn!("get_by_id", repo.get_by_id(&id)).unwrap();
+        single_conn!(
+            "update",
+            repo.update(create_test_plugin(&id, "/plugin-v2.js"))
+        )
+        .unwrap();
+        single_conn!("list_paginated", repo.list_paginated(query())).unwrap();
+        single_conn!("count", repo.count()).unwrap();
+        single_conn!("has_entries", repo.has_entries()).unwrap();
+        single_conn!(
+            "store_compiled_code",
+            repo.store_compiled_code(&id, "compiled", Some("hash"))
+        )
+        .unwrap();
+        single_conn!("get_compiled_code", repo.get_compiled_code(&id)).unwrap();
+        single_conn!("has_compiled_code", repo.has_compiled_code(&id)).unwrap();
+        single_conn!("get_source_hash", repo.get_source_hash(&id)).unwrap();
+        single_conn!(
+            "invalidate_compiled_code",
+            repo.invalidate_compiled_code(&id)
+        )
+        .unwrap();
+        single_conn!(
+            "invalidate_all_compiled_code",
+            repo.invalidate_all_compiled_code()
+        )
+        .unwrap();
+        single_conn!("drop_all_entries", repo.drop_all_entries()).unwrap();
     }
 
     #[tokio::test]

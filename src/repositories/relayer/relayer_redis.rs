@@ -597,13 +597,18 @@ mod tests {
     }
 
     async fn setup_test_repo() -> RedisRelayerRepository {
-        let redis_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/".to_string());
+        setup_test_repo_with_pool_size(16).await
+    }
+
+    async fn setup_test_repo_with_pool_size(pool_size: usize) -> RedisRelayerRepository {
+        let redis_url = std::env::var("REDIS_TEST_URL")
+            .or_else(|_| std::env::var("REDIS_URL"))
+            .unwrap_or_else(|_| "redis://127.0.0.1:6379/".to_string());
         let cfg = Config::from_url(&redis_url);
         let pool = Arc::new(
             cfg.builder()
                 .expect("Failed to create pool builder")
-                .max_size(16)
+                .max_size(pool_size)
                 .runtime(Runtime::Tokio1)
                 .build()
                 .expect("Failed to build Redis pool"),
@@ -615,6 +620,85 @@ mod tests {
 
         RedisRelayerRepository::new(connections, key_prefix)
             .expect("Failed to create Redis relayer repository")
+    }
+
+    /// Runs `$call` with a timeout. With a pool of one connection, a method that holds its
+    /// connection while asking for a second one waits forever, so a timeout means the method
+    /// nests pool acquisitions.
+    macro_rules! single_conn {
+        ($name:literal, $call:expr) => {
+            tokio::time::timeout(std::time::Duration::from_secs(5), $call)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{} waited for a second pool connection (nested acquisition)",
+                        $name
+                    )
+                })
+        };
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_methods_work_with_single_connection_pool() {
+        let repo = setup_test_repo_with_pool_size(1).await;
+        let id = uuid::Uuid::new_v4().to_string();
+        let relayer = create_test_relayer(&id);
+        let query = || PaginationQuery {
+            page: 1,
+            per_page: 10,
+        };
+
+        single_conn!("create", repo.create(relayer.clone())).unwrap();
+        single_conn!("get_by_id", repo.get_by_id(id.clone())).unwrap();
+        single_conn!("list_all", repo.list_all()).unwrap();
+        single_conn!("list_paginated", repo.list_paginated(query())).unwrap();
+        single_conn!("count", repo.count()).unwrap();
+        single_conn!("has_entries", repo.has_entries()).unwrap();
+        single_conn!("list_active", repo.list_active()).unwrap();
+        single_conn!(
+            "list_by_signer_id",
+            repo.list_by_signer_id(&relayer.signer_id)
+        )
+        .unwrap();
+        single_conn!(
+            "list_by_notification_id",
+            repo.list_by_notification_id("test-notification")
+        )
+        .unwrap();
+        single_conn!("update", repo.update(id.clone(), relayer.clone())).unwrap();
+        single_conn!(
+            "partial_update",
+            repo.partial_update(
+                id.clone(),
+                UpdateRelayerRequest {
+                    paused: Some(true),
+                    ..Default::default()
+                }
+            )
+        )
+        .unwrap();
+        single_conn!(
+            "disable_relayer",
+            repo.disable_relayer(
+                id.clone(),
+                DisabledReason::BalanceCheckFailed("test reason".to_string())
+            )
+        )
+        .unwrap();
+        single_conn!("enable_relayer", repo.enable_relayer(id.clone())).unwrap();
+        single_conn!(
+            "update_policy",
+            repo.update_policy(
+                id.clone(),
+                RelayerNetworkPolicy::Evm(RelayerEvmPolicy::default())
+            )
+        )
+        .unwrap();
+        assert!(repo.is_persistent_storage());
+        assert!(repo.connection_info().is_some());
+        single_conn!("delete_by_id", repo.delete_by_id(id.clone())).unwrap();
+        single_conn!("drop_all_entries", repo.drop_all_entries()).unwrap();
     }
 
     #[ignore = "Requires active Redis instance"]
