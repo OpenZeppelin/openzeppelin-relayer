@@ -496,9 +496,11 @@ mod tests {
 
         let url = "https://test-expires-after-time.example.com";
         let expiration = chrono::Duration::seconds(60);
-        let mut metadata = RpcConfigMetadata::default();
-        // Set pause to expire in the past
-        metadata.paused_until = Some(Utc::now() - chrono::Duration::seconds(60));
+        let metadata = RpcConfigMetadata {
+            // Set pause to expire in the past
+            paused_until: Some(Utc::now() - chrono::Duration::seconds(60)),
+            ..Default::default()
+        };
         store.update_metadata(url, metadata);
 
         // Should not be paused if pause time has expired
@@ -709,8 +711,10 @@ mod tests {
         let expiration = chrono::Duration::seconds(60);
 
         // Create metadata with expired pause but no recent failures
-        let mut metadata = RpcConfigMetadata::default();
-        metadata.paused_until = Some(Utc::now() - chrono::Duration::seconds(10)); // Expired
+        let metadata = RpcConfigMetadata {
+            paused_until: Some(Utc::now() - chrono::Duration::seconds(10)), // Expired
+            ..Default::default()
+        };
         store.update_metadata(url, metadata);
 
         // Check pause status - should expire and clean up

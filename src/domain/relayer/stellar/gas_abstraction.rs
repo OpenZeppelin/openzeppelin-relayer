@@ -1215,14 +1215,16 @@ mod tests {
 
     /// Helper function to create a test relayer with user fee payment strategy
     fn create_test_relayer_with_user_fee_strategy() -> RelayerRepoModel {
-        let mut policy = RelayerStellarPolicy::default();
-        policy.fee_payment_strategy = Some(crate::models::StellarFeePaymentStrategy::User);
-        policy.allowed_tokens = Some(vec![crate::models::StellarAllowedTokensPolicy {
-            asset: USDC_ASSET.to_string(),
-            metadata: None,
-            max_allowed_fee: None,
-            swap_config: None,
-        }]);
+        let policy = RelayerStellarPolicy {
+            fee_payment_strategy: Some(crate::models::StellarFeePaymentStrategy::User),
+            allowed_tokens: Some(vec![crate::models::StellarAllowedTokensPolicy {
+                asset: USDC_ASSET.to_string(),
+                metadata: None,
+                max_allowed_fee: None,
+                swap_config: None,
+            }]),
+            ..Default::default()
+        };
 
         RelayerRepoModel {
             id: "test-relayer-id".to_string(),
@@ -1997,10 +1999,8 @@ mod tests {
         assert!(result.is_ok());
 
         // Verify the sequence number is set correctly (current + 1 = 101)
-        if let Ok(envelope) = result {
-            if let TransactionEnvelope::Tx(tx_env) = envelope {
-                assert_eq!(tx_env.tx.seq_num.0, 101);
-            }
+        if let Ok(TransactionEnvelope::Tx(tx_env)) = result {
+            assert_eq!(tx_env.tx.seq_num.0, 101);
         }
     }
 
@@ -2712,14 +2712,16 @@ mod tests {
     #[tokio::test]
     async fn test_build_sponsored_transaction_non_user_fee_strategy() {
         // Create relayer with Relayer fee payment strategy (not User)
-        let mut policy = RelayerStellarPolicy::default();
-        policy.fee_payment_strategy = Some(crate::models::StellarFeePaymentStrategy::Relayer);
-        policy.allowed_tokens = Some(vec![crate::models::StellarAllowedTokensPolicy {
-            asset: USDC_ASSET.to_string(),
-            metadata: None,
-            max_allowed_fee: None,
-            swap_config: None,
-        }]);
+        let policy = RelayerStellarPolicy {
+            fee_payment_strategy: Some(crate::models::StellarFeePaymentStrategy::Relayer),
+            allowed_tokens: Some(vec![crate::models::StellarAllowedTokensPolicy {
+                asset: USDC_ASSET.to_string(),
+                metadata: None,
+                max_allowed_fee: None,
+                swap_config: None,
+            }]),
+            ..Default::default()
+        };
 
         let relayer_model = RelayerRepoModel {
             id: "test-relayer-id".to_string(),
@@ -2836,15 +2838,17 @@ mod tests {
 
     /// Helper function to create a relayer with Soroban token support
     fn create_test_relayer_with_soroban_token() -> RelayerRepoModel {
-        let mut policy = RelayerStellarPolicy::default();
-        policy.fee_payment_strategy = Some(crate::models::StellarFeePaymentStrategy::User);
-        // Use a Soroban contract address (C...) as the allowed token
-        policy.allowed_tokens = Some(vec![crate::models::StellarAllowedTokensPolicy {
-            asset: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC".to_string(),
-            metadata: None,
-            max_allowed_fee: None,
-            swap_config: None,
-        }]);
+        let policy = RelayerStellarPolicy {
+            fee_payment_strategy: Some(crate::models::StellarFeePaymentStrategy::User),
+            // Use a Soroban contract address (C...) as the allowed token
+            allowed_tokens: Some(vec![crate::models::StellarAllowedTokensPolicy {
+                asset: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC".to_string(),
+                metadata: None,
+                max_allowed_fee: None,
+                swap_config: None,
+            }]),
+            ..Default::default()
+        };
 
         RelayerRepoModel {
             id: "test-relayer-id".to_string(),
@@ -3015,22 +3019,24 @@ mod tests {
         );
 
         // Create relayer that allows both classic and Soroban tokens
-        let mut policy = RelayerStellarPolicy::default();
-        policy.fee_payment_strategy = Some(crate::models::StellarFeePaymentStrategy::User);
-        policy.allowed_tokens = Some(vec![
-            crate::models::StellarAllowedTokensPolicy {
-                asset: USDC_ASSET.to_string(), // Classic asset
-                metadata: None,
-                max_allowed_fee: None,
-                swap_config: None,
-            },
-            crate::models::StellarAllowedTokensPolicy {
-                asset: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC".to_string(),
-                metadata: None,
-                max_allowed_fee: None,
-                swap_config: None,
-            },
-        ]);
+        let policy = RelayerStellarPolicy {
+            fee_payment_strategy: Some(crate::models::StellarFeePaymentStrategy::User),
+            allowed_tokens: Some(vec![
+                crate::models::StellarAllowedTokensPolicy {
+                    asset: USDC_ASSET.to_string(), // Classic asset
+                    metadata: None,
+                    max_allowed_fee: None,
+                    swap_config: None,
+                },
+                crate::models::StellarAllowedTokensPolicy {
+                    asset: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC".to_string(),
+                    metadata: None,
+                    max_allowed_fee: None,
+                    swap_config: None,
+                },
+            ]),
+            ..Default::default()
+        };
 
         let relayer_model = RelayerRepoModel {
             id: "test-relayer-id".to_string(),

@@ -1348,26 +1348,30 @@ mod tests {
 
         #[test]
         fn test_native_allowed() {
-            let mut policy = RelayerStellarPolicy::default();
-            policy.allowed_tokens = Some(vec![StellarAllowedTokensPolicy {
-                asset: "native".to_string(),
-                metadata: None,
-                swap_config: None,
-                max_allowed_fee: None,
-            }]);
+            let policy = RelayerStellarPolicy {
+                allowed_tokens: Some(vec![StellarAllowedTokensPolicy {
+                    asset: "native".to_string(),
+                    metadata: None,
+                    swap_config: None,
+                    max_allowed_fee: None,
+                }]),
+                ..Default::default()
+            };
             assert!(StellarTransactionValidator::validate_allowed_token("native", &policy).is_ok());
             assert!(StellarTransactionValidator::validate_allowed_token("", &policy).is_ok());
         }
 
         #[test]
         fn test_native_not_allowed() {
-            let mut policy = RelayerStellarPolicy::default();
-            policy.allowed_tokens = Some(vec![StellarAllowedTokensPolicy {
-                asset: format!("USDC:{TEST_PK}"),
-                metadata: None,
-                swap_config: None,
-                max_allowed_fee: None,
-            }]);
+            let policy = RelayerStellarPolicy {
+                allowed_tokens: Some(vec![StellarAllowedTokensPolicy {
+                    asset: format!("USDC:{TEST_PK}"),
+                    metadata: None,
+                    swap_config: None,
+                    max_allowed_fee: None,
+                }]),
+                ..Default::default()
+            };
             let result = StellarTransactionValidator::validate_allowed_token("native", &policy);
             assert!(result.is_err());
             assert!(result
@@ -1379,25 +1383,29 @@ mod tests {
         #[test]
         fn test_token_allowed() {
             let token = format!("USDC:{TEST_PK}");
-            let mut policy = RelayerStellarPolicy::default();
-            policy.allowed_tokens = Some(vec![StellarAllowedTokensPolicy {
-                asset: token.clone(),
-                metadata: None,
-                swap_config: None,
-                max_allowed_fee: None,
-            }]);
+            let policy = RelayerStellarPolicy {
+                allowed_tokens: Some(vec![StellarAllowedTokensPolicy {
+                    asset: token.clone(),
+                    metadata: None,
+                    swap_config: None,
+                    max_allowed_fee: None,
+                }]),
+                ..Default::default()
+            };
             assert!(StellarTransactionValidator::validate_allowed_token(&token, &policy).is_ok());
         }
 
         #[test]
         fn test_token_not_allowed() {
-            let mut policy = RelayerStellarPolicy::default();
-            policy.allowed_tokens = Some(vec![StellarAllowedTokensPolicy {
-                asset: format!("USDC:{TEST_PK}"),
-                metadata: None,
-                swap_config: None,
-                max_allowed_fee: None,
-            }]);
+            let policy = RelayerStellarPolicy {
+                allowed_tokens: Some(vec![StellarAllowedTokensPolicy {
+                    asset: format!("USDC:{TEST_PK}"),
+                    metadata: None,
+                    swap_config: None,
+                    max_allowed_fee: None,
+                }]),
+                ..Default::default()
+            };
             let result = StellarTransactionValidator::validate_allowed_token(
                 &format!("AQUA:{TEST_PK_2}"),
                 &policy,
@@ -1421,15 +1429,19 @@ mod tests {
 
         #[test]
         fn test_fee_within_limit() {
-            let mut policy = RelayerStellarPolicy::default();
-            policy.max_fee = Some(1_000_000);
+            let policy = RelayerStellarPolicy {
+                max_fee: Some(1_000_000),
+                ..Default::default()
+            };
             assert!(StellarTransactionValidator::validate_max_fee(500_000, &policy).is_ok());
         }
 
         #[test]
         fn test_fee_exceeds_limit() {
-            let mut policy = RelayerStellarPolicy::default();
-            policy.max_fee = Some(1_000_000);
+            let policy = RelayerStellarPolicy {
+                max_fee: Some(1_000_000),
+                ..Default::default()
+            };
             let result = StellarTransactionValidator::validate_max_fee(2_000_000, &policy);
             assert!(result.is_err());
             assert!(result.unwrap_err().to_string().contains("Max fee exceeded"));
@@ -1452,13 +1464,15 @@ mod tests {
 
         #[test]
         fn test_no_max_allowed_fee_in_entry() {
-            let mut policy = RelayerStellarPolicy::default();
-            policy.allowed_tokens = Some(vec![StellarAllowedTokensPolicy {
-                asset: "USDC:ISSUER".to_string(),
-                metadata: None,
-                swap_config: None,
-                max_allowed_fee: None,
-            }]);
+            let policy = RelayerStellarPolicy {
+                allowed_tokens: Some(vec![StellarAllowedTokensPolicy {
+                    asset: "USDC:ISSUER".to_string(),
+                    metadata: None,
+                    swap_config: None,
+                    max_allowed_fee: None,
+                }]),
+                ..Default::default()
+            };
             assert!(StellarTransactionValidator::validate_token_max_fee(
                 "USDC:ISSUER",
                 1_000_000,
@@ -1469,13 +1483,15 @@ mod tests {
 
         #[test]
         fn test_fee_within_token_limit() {
-            let mut policy = RelayerStellarPolicy::default();
-            policy.allowed_tokens = Some(vec![StellarAllowedTokensPolicy {
-                asset: "USDC:ISSUER".to_string(),
-                metadata: None,
-                swap_config: None,
-                max_allowed_fee: Some(1_000_000),
-            }]);
+            let policy = RelayerStellarPolicy {
+                allowed_tokens: Some(vec![StellarAllowedTokensPolicy {
+                    asset: "USDC:ISSUER".to_string(),
+                    metadata: None,
+                    swap_config: None,
+                    max_allowed_fee: Some(1_000_000),
+                }]),
+                ..Default::default()
+            };
             assert!(StellarTransactionValidator::validate_token_max_fee(
                 "USDC:ISSUER",
                 500_000,
@@ -1486,13 +1502,15 @@ mod tests {
 
         #[test]
         fn test_fee_exceeds_token_limit() {
-            let mut policy = RelayerStellarPolicy::default();
-            policy.allowed_tokens = Some(vec![StellarAllowedTokensPolicy {
-                asset: "USDC:ISSUER".to_string(),
-                metadata: None,
-                swap_config: None,
-                max_allowed_fee: Some(1_000_000),
-            }]);
+            let policy = RelayerStellarPolicy {
+                allowed_tokens: Some(vec![StellarAllowedTokensPolicy {
+                    asset: "USDC:ISSUER".to_string(),
+                    metadata: None,
+                    swap_config: None,
+                    max_allowed_fee: Some(1_000_000),
+                }]),
+                ..Default::default()
+            };
             let result = StellarTransactionValidator::validate_token_max_fee(
                 "USDC:ISSUER",
                 2_000_000,
@@ -2105,13 +2123,15 @@ mod tests {
         #[test]
         fn test_token_not_in_allowed_list() {
             let envelope = create_simple_v1_envelope(TEST_PK, TEST_PK_2);
-            let mut policy = RelayerStellarPolicy::default();
-            policy.allowed_tokens = Some(vec![StellarAllowedTokensPolicy {
-                asset: format!("USDC:{TEST_PK}"),
-                metadata: None,
-                swap_config: None,
-                max_allowed_fee: None,
-            }]);
+            let policy = RelayerStellarPolicy {
+                allowed_tokens: Some(vec![StellarAllowedTokensPolicy {
+                    asset: format!("USDC:{TEST_PK}"),
+                    metadata: None,
+                    swap_config: None,
+                    max_allowed_fee: None,
+                }]),
+                ..Default::default()
+            };
 
             // Native payment but only USDC is allowed
             let result = StellarTransactionValidator::validate_token_payment(
@@ -2127,13 +2147,15 @@ mod tests {
         #[test]
         fn test_payment_exceeds_token_max_fee() {
             let envelope = create_simple_v1_envelope(TEST_PK, TEST_PK_2);
-            let mut policy = RelayerStellarPolicy::default();
-            policy.allowed_tokens = Some(vec![StellarAllowedTokensPolicy {
-                asset: "native".to_string(),
-                metadata: None,
-                swap_config: None,
-                max_allowed_fee: Some(500_000), // Max 0.5 XLM
-            }]);
+            let policy = RelayerStellarPolicy {
+                allowed_tokens: Some(vec![StellarAllowedTokensPolicy {
+                    asset: "native".to_string(),
+                    metadata: None,
+                    swap_config: None,
+                    max_allowed_fee: Some(500_000), // Max 0.5 XLM
+                }]),
+                ..Default::default()
+            };
 
             // Payment is 1M but max allowed is 500K
             let result = StellarTransactionValidator::validate_token_payment(
@@ -2173,13 +2195,15 @@ mod tests {
                 signatures: vec![].try_into().unwrap(),
             });
 
-            let mut policy = RelayerStellarPolicy::default();
-            policy.allowed_tokens = Some(vec![StellarAllowedTokensPolicy {
-                asset: usdc_asset.clone(),
-                metadata: None,
-                swap_config: None,
-                max_allowed_fee: None,
-            }]);
+            let policy = RelayerStellarPolicy {
+                allowed_tokens: Some(vec![StellarAllowedTokensPolicy {
+                    asset: usdc_asset.clone(),
+                    metadata: None,
+                    swap_config: None,
+                    max_allowed_fee: None,
+                }]),
+                ..Default::default()
+            };
 
             let result = StellarTransactionValidator::validate_token_payment(
                 &envelope,
@@ -2280,14 +2304,15 @@ mod tests {
 
         fn create_usdc_policy() -> RelayerStellarPolicy {
             let usdc_asset = format!("USDC:{USDC_ISSUER}");
-            let mut policy = RelayerStellarPolicy::default();
-            policy.allowed_tokens = Some(vec![StellarAllowedTokensPolicy {
-                asset: usdc_asset,
-                metadata: None,
-                swap_config: None,
-                max_allowed_fee: None,
-            }]);
-            policy
+            RelayerStellarPolicy {
+                allowed_tokens: Some(vec![StellarAllowedTokensPolicy {
+                    asset: usdc_asset,
+                    metadata: None,
+                    swap_config: None,
+                    max_allowed_fee: None,
+                }]),
+                ..Default::default()
+            }
         }
 
         fn create_mock_provider_with_balance(balance: i64) -> MockStellarProviderTrait {
@@ -2553,13 +2578,15 @@ mod tests {
         async fn test_fee_exceeds_token_max() {
             let envelope = create_usdc_payment_envelope(TEST_PK, TEST_PK_2, 1_000_000);
             let usdc_asset = format!("USDC:{USDC_ISSUER}");
-            let mut policy = RelayerStellarPolicy::default();
-            policy.allowed_tokens = Some(vec![StellarAllowedTokensPolicy {
-                asset: usdc_asset,
-                metadata: None,
-                swap_config: None,
-                max_allowed_fee: Some(500_000), // Lower than payment amount
-            }]);
+            let policy = RelayerStellarPolicy {
+                allowed_tokens: Some(vec![StellarAllowedTokensPolicy {
+                    asset: usdc_asset,
+                    metadata: None,
+                    swap_config: None,
+                    max_allowed_fee: Some(500_000), // Lower than payment amount
+                }]),
+                ..Default::default()
+            };
 
             let provider = create_mock_provider_with_balance(10_000_000_000);
             let dex_service = create_mock_dex_service();

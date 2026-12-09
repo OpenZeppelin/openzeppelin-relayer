@@ -334,7 +334,7 @@ mod tests {
             .returning(move |_| Box::pin(async move { Ok(expected_signature) }));
 
         let mut tx_repo_mock = MockTransactionRepository::new();
-        tx_repo_mock.expect_create().returning(|tx| Ok(tx));
+        tx_repo_mock.expect_create().returning(Ok);
 
         tx_repo_mock
             .expect_partial_update()

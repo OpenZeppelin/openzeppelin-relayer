@@ -163,8 +163,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_consecutive_provides_5_min_window() {
+    const _: () = {
         // Consecutive failures = quick trigger for complete RPC outage (~5 min)
         // EVM: 25 failures × 12s backoff = 300s = 5 min
         // Stellar: 100 failures × 3s backoff = 300s = 5 min
@@ -172,10 +171,9 @@ mod tests {
         assert!(EVM_MAX_CONSECUTIVE_STATUS_FAILURES >= 25);
         assert!(STELLAR_MAX_CONSECUTIVE_STATUS_FAILURES >= 100);
         assert!(SOLANA_MAX_CONSECUTIVE_STATUS_FAILURES >= 38);
-    }
+    };
 
-    #[test]
-    fn test_total_provides_15_min_window() {
+    const _: () = {
         // Total failures = safety net for flaky RPC (~15 min)
         // EVM: 75 failures × 12s backoff = 900s = 15 min
         // Stellar: 300 failures × 3s backoff = 900s = 15 min
@@ -183,13 +181,12 @@ mod tests {
         assert!(EVM_MAX_TOTAL_STATUS_FAILURES >= 75);
         assert!(STELLAR_MAX_TOTAL_STATUS_FAILURES >= 300);
         assert!(SOLANA_MAX_TOTAL_STATUS_FAILURES >= 115);
-    }
+    };
 
-    #[test]
-    fn test_total_failures_greater_than_consecutive() {
+    const _: () = {
         // Total failures should always be greater than consecutive (safety net)
         assert!(EVM_MAX_TOTAL_STATUS_FAILURES > EVM_MAX_CONSECUTIVE_STATUS_FAILURES);
         assert!(STELLAR_MAX_TOTAL_STATUS_FAILURES > STELLAR_MAX_CONSECUTIVE_STATUS_FAILURES);
         assert!(SOLANA_MAX_TOTAL_STATUS_FAILURES > SOLANA_MAX_CONSECUTIVE_STATUS_FAILURES);
-    }
+    };
 }
