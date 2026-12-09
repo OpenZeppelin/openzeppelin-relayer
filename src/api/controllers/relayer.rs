@@ -667,7 +667,7 @@ where
 
 /// Reports a transaction of another relayer as missing, so a route cannot
 /// read or act on a record its relayer does not own.
-fn ensure_owned_by(tx: &TransactionRepoModel, relayer_id: &str) -> Result<(), ApiError> {
+pub(crate) fn ensure_owned_by(tx: &TransactionRepoModel, relayer_id: &str) -> Result<(), ApiError> {
     if tx.relayer_id == relayer_id {
         Ok(())
     } else {
