@@ -8,6 +8,34 @@ use eyre::Result;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// Redis URL for the Redis-backed tests (marked `#[ignore]`): `REDIS_TEST_URL`, then
+/// `REDIS_URL`, then a local default.
+#[cfg(test)]
+pub(crate) fn redis_test_url() -> String {
+    std::env::var("REDIS_TEST_URL")
+        .or_else(|_| std::env::var("REDIS_URL"))
+        .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string())
+}
+
+/// Awaits `$call` with a 5-second timeout, for tests that run a repository against a pool of
+/// one connection. A method that holds its connection while asking for a second one waits
+/// forever there, so a timeout means the method nests pool acquisitions (see the Redis pool
+/// invariant in CLAUDE.md). Defined before the `mod` declarations below so that every
+/// repository's test module can use it.
+#[cfg(test)]
+macro_rules! single_conn {
+    ($name:literal, $call:expr) => {
+        tokio::time::timeout(std::time::Duration::from_secs(5), $call)
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{} waited for a second pool connection (nested acquisition)",
+                    $name
+                )
+            })
+    };
+}
+
 mod relayer;
 pub use relayer::*;
 

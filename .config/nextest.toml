@@ -1,0 +1,19 @@
+# cargo-nextest configuration: https://nexte.st/docs/configuration/
+
+[profile.default]
+# Report tests that hang instead of waiting for the CI job timeout.
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[profile.ci]
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+# Plugin tests bind the fixed Unix socket /tmp/relayer-plugin-shared.sock
+# (services/plugins/shared_socket.rs). nextest runs each test in its own process, so two of
+# them at once fail with "Address already in use". Run this group one test at a time.
+[test-groups]
+plugin-shared-socket = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'test(/^services::plugins::/) | test(/^bootstrap::initialize_plugins::/)'
+test-group = 'plugin-shared-socket'
