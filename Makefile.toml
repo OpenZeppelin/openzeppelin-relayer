@@ -59,3 +59,28 @@ echo ""
 TEST_REGISTRY_PATH=tests/integration/config/local-standalone/registry.json \
     cargo test --features integration-tests --test integration
 '''
+
+[tasks.verify]
+description = "Fast pre-PR check: formatting, clippy on all targets (including tests), lockfile"
+script = [
+  "cargo fmt --all -- --check",
+  "cargo clippy --all-features --workspace --all-targets --no-deps --locked -- -D warnings --allow deprecated",
+]
+
+[tasks.test-redis]
+description = "Run the Redis-backed tests (marked #[ignore]) against a throwaway Redis container on port 6379"
+script = '''
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Reuse any Redis already listening on 6379 (local install or the docker-compose stack).
+container=relayer-test-redis
+if ! nc -z 127.0.0.1 6379 2> /dev/null; then
+    docker run -d --rm --name "$container" -p 6379:6379 redis:7 > /dev/null
+    trap 'docker stop "$container" > /dev/null' EXIT
+    until docker exec "$container" redis-cli ping > /dev/null 2>&1; do sleep 0.2; done
+fi
+
+export REDIS_URL=redis://127.0.0.1:6379/
+cargo test --lib --locked -- --ignored repositories:: utils::redis::
+'''
