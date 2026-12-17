@@ -1,7 +1,7 @@
 use crate::constants::{
     ARBITRUM_GAS_LIMIT, ARBITRUM_TIME_TO_RESUBMIT, DEFAULT_GAS_LIMIT, DEFAULT_TRANSACTION_SPEED,
-    DEFAULT_TX_VALID_TIMESPAN, EVM_MIN_AGE_FOR_RESUBMIT_SECONDS, MAXIMUM_NOOP_RETRY_ATTEMPTS,
-    MAXIMUM_TX_ATTEMPTS, MAXIMUM_TX_PAYLOADS,
+    DEFAULT_TX_VALID_TIMESPAN, EVM_MIN_AGE_FOR_RESUBMIT_SECONDS, GAS_LIMIT_BUFFER_MULTIPLIER,
+    MAXIMUM_NOOP_RETRY_ATTEMPTS, MAXIMUM_TX_ATTEMPTS, MAXIMUM_TX_PAYLOADS,
 };
 use crate::domain::get_age_since_created;
 use crate::models::EvmNetwork;
@@ -37,8 +37,12 @@ pub async fn make_noop<P: EvmProviderTrait>(
         if let Some(provider) = provider {
             match provider.estimate_gas(evm_data).await {
                 Ok(estimated_gas) => {
-                    // Use the estimated gas, but ensure it's at least the default minimum
-                    evm_data.gas_limit = Some(estimated_gas.max(DEFAULT_GAS_LIMIT));
+                    // Buffer the estimate, since the L1 data fee can rise before the noop lands,
+                    // and ensure it's at least the default minimum
+                    evm_data.gas_limit = Some(
+                        (estimated_gas.saturating_mul(GAS_LIMIT_BUFFER_MULTIPLIER) / 100)
+                            .max(DEFAULT_GAS_LIMIT),
+                    );
                 }
                 Err(e) => {
                     // If estimation fails, fall back to a conservative estimate
@@ -599,7 +603,7 @@ mod tests {
         assert!(result.is_ok());
 
         // Verify the transaction was updated correctly with estimated gas
-        assert_eq!(evm_data.gas_limit, Some(35_000)); // Should use estimated gas
+        assert_eq!(evm_data.gas_limit, Some(38_500)); // Estimated gas with the buffer
         assert_eq!(evm_data.to.unwrap(), evm_data.from); // Should send to self
         assert_eq!(evm_data.value, U256::from(0u64)); // Zero value
         assert_eq!(evm_data.data.unwrap(), "0x"); // Empty data
