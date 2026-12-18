@@ -13,9 +13,9 @@ use tracing::{debug, error, info, warn};
 use crate::{
     constants::{
         matches_known_transaction, ALREADY_SUBMITTED_PATTERNS, DEFAULT_EVM_GAS_LIMIT_ESTIMATION,
-        DEFAULT_EVM_STATUS_CHECK_RETRY_DELAY_SECONDS, EVM_MIN_AGE_FOR_RESUBMIT_SECONDS,
-        GAS_LIMIT_BUFFER_MULTIPLIER, MAXIMUM_TX_PAYLOADS, MAX_NONCE_TOO_HIGH_RETRIES,
-        NONCE_TOO_HIGH_PATTERNS,
+        DEFAULT_EVM_STATUS_CHECK_RETRY_DELAY_SECONDS, DEFAULT_GAS_LIMIT,
+        EVM_MIN_AGE_FOR_RESUBMIT_SECONDS, GAS_LIMIT_BUFFER_MULTIPLIER, MAXIMUM_TX_PAYLOADS,
+        MAX_NONCE_TOO_HIGH_RETRIES, NONCE_TOO_HIGH_PATTERNS,
     },
     domain::{
         evm::{has_signed_payload, is_noop, is_reprice_net_due, is_unsent, timestamp_not_before},
@@ -1184,7 +1184,7 @@ where
         }
 
         // set the gas price
-        let price_params: PriceParams = self
+        let mut price_params: PriceParams = self
             .price_calculator
             .get_transaction_price_params(&evm_data, relayer)
             .await?;
@@ -1197,10 +1197,39 @@ where
         );
 
         // Validate the relayer has sufficient balance before consuming nonce and signing
-        if let Err(balance_error) = self
+        let mut balance_check = self
             .ensure_sufficient_balance(price_params.total_cost)
-            .await
+            .await;
+
+        // `make_noop` buffers an Arbitrum NOOP's gas estimate. If the relayer cannot
+        // afford the buffer, send the NOOP with the plain estimate instead of failing it.
+        let mut noop_gas_limit = None;
+        if matches!(balance_check, Err(TransactionError::InsufficientBalance(_)))
+            && is_noop(&evm_data)
+            && self.is_arbitrum_network(&tx).await
         {
+            let estimate = self
+                .provider
+                .estimate_gas(&evm_data)
+                .await
+                .map_err(|e| {
+                    TransactionError::UnexpectedError(format!("Failed to estimate gas: {e}"))
+                })?
+                .max(DEFAULT_GAS_LIMIT);
+            if evm_data.gas_limit.is_some_and(|limit| estimate < limit) {
+                evm_data.gas_limit = Some(estimate);
+                price_params = self
+                    .price_calculator
+                    .get_transaction_price_params(&evm_data, relayer)
+                    .await?;
+                balance_check = self
+                    .ensure_sufficient_balance(price_params.total_cost)
+                    .await;
+                noop_gas_limit = Some(estimate);
+            }
+        }
+
+        if let Err(balance_error) = balance_check {
             // Only mark as Failed for actual insufficient balance, not RPC errors
             match &balance_error {
                 TransactionError::InsufficientBalance(_) => {
@@ -1315,10 +1344,13 @@ where
         };
 
         // Apply price params for signing (recalculated on every attempt)
-        let updated_evm_data = tx_with_nonce
+        let mut updated_evm_data = tx_with_nonce
             .network_data
             .get_evm_transaction_data()?
             .with_price_params(price_params.clone());
+        if noop_gas_limit.is_some() {
+            updated_evm_data.gas_limit = noop_gas_limit;
+        }
 
         // Now sign the transaction - if this fails, we still have the tx with nonce saved
         let sig_result = self
@@ -2541,6 +2573,148 @@ mod tests {
             "Status reason should contain insufficient balance error, got: {:?}",
             updated_tx.status_reason
         );
+    }
+
+    /// Prepares an Arbitrum gap-filling NOOP whose gas limit is the buffered estimate
+    /// (38_500 for an estimate of 35_000), at 1 gwei. Returns the prepared transaction
+    /// and the gas limit it was signed with.
+    async fn prepare_buffered_arbitrum_noop(
+        balance_gwei: u64,
+    ) -> (TransactionRepoModel, Option<u64>) {
+        let mut mock_transaction = MockTransactionRepository::new();
+        let mut mock_provider = MockEvmProviderTrait::new();
+        let mut mock_signer = MockSigner::new();
+        let mut mock_job_producer = MockJobProducerTrait::new();
+        let mut mock_price_calculator = MockPriceCalculator::new();
+
+        let relayer = create_test_relayer_with_policy(RelayerEvmPolicy {
+            min_balance: Some(0),
+            ..Default::default()
+        });
+        let mut test_tx = create_test_transaction();
+        let mut evm_data = test_tx.network_data.get_evm_transaction_data().unwrap();
+        evm_data.value = U256::ZERO;
+        evm_data.data = Some("0x".to_string());
+        evm_data.to = Some(evm_data.from.clone());
+        evm_data.speed = Some(Speed::Fast);
+        evm_data.gas_price = None;
+        evm_data.gas_limit = Some(38_500);
+        evm_data.nonce = Some(7);
+        test_tx.network_data = NetworkTransactionData::Evm(evm_data);
+
+        mock_price_calculator
+            .expect_get_transaction_price_params()
+            .returning(|data, _| {
+                Ok(PriceParams {
+                    gas_price: Some(1_000_000_000),
+                    max_fee_per_gas: None,
+                    max_priority_fee_per_gas: None,
+                    is_min_bumped: None,
+                    extra_fee: None,
+                    total_cost: U256::from(data.gas_limit.unwrap()) * U256::from(1_000_000_000u64),
+                })
+            });
+
+        mock_provider.expect_get_balance().returning(move |_| {
+            Box::pin(ready(Ok(
+                U256::from(balance_gwei) * U256::from(1_000_000_000u64)
+            )))
+        });
+        mock_provider
+            .expect_estimate_gas()
+            .returning(|_| Box::pin(ready(Ok(35_000))));
+        mock_provider.expect_get_block_by_number().returning(|| {
+            Box::pin(async {
+                use alloy::{network::AnyRpcBlock, rpc::types::Block};
+                let mut block: Block = Block::default();
+                block.header.gas_limit = 30_000_000u64;
+                Ok(AnyRpcBlock::from(block))
+            })
+        });
+
+        let signed_gas_limit = Arc::new(std::sync::Mutex::new(None));
+        let signed_gas_limit_clone = signed_gas_limit.clone();
+        mock_signer
+            .expect_sign_transaction()
+            .returning(move |data| {
+                *signed_gas_limit_clone.lock().unwrap() =
+                    data.get_evm_transaction_data().unwrap().gas_limit;
+                Box::pin(ready(Ok(
+                    crate::domain::relayer::SignTransactionResponse::Evm(
+                        crate::domain::relayer::SignTransactionResponseEvm {
+                            hash: "0xtx_hash".to_string(),
+                            signature: crate::models::EvmTransactionDataSignature {
+                                r: "r".to_string(),
+                                s: "s".to_string(),
+                                v: 1,
+                                sig: "0xsignature".to_string(),
+                            },
+                            raw: vec![1, 2, 3],
+                        },
+                    ),
+                )))
+            });
+
+        let fresh_tx = test_tx.clone();
+        mock_transaction
+            .expect_get_by_id_on_primary()
+            .returning(move |_| Ok(fresh_tx.clone()));
+        let test_tx_clone = test_tx.clone();
+        mock_transaction
+            .expect_partial_update_if_version()
+            .returning(move |_, _, update| {
+                let mut updated_tx = test_tx_clone.clone();
+                updated_tx.apply_partial_update(update);
+                Ok(updated_tx)
+            });
+
+        mock_job_producer
+            .expect_produce_submit_transaction_job()
+            .returning(|_, _| Box::pin(ready(Ok(()))));
+        mock_job_producer
+            .expect_produce_send_notification_job()
+            .returning(|_, _| Box::pin(ready(Ok(()))));
+        // A failed NOOP releases its nonce, which queues a nonce health check
+        mock_job_producer
+            .expect_produce_relayer_health_check_job()
+            .returning(|_, _| Box::pin(ready(Ok(()))));
+
+        let evm_transaction = EvmRelayerTransaction {
+            relayer,
+            provider: mock_provider,
+            relayer_repository: Arc::new(MockRelayerRepository::new()),
+            network_repository: Arc::new(arbitrum_mock_network()),
+            transaction_repository: Arc::new(mock_transaction),
+            transaction_counter_service: Arc::new(MockTransactionCounterTrait::new()),
+            job_producer: Arc::new(mock_job_producer),
+            price_calculator: mock_price_calculator,
+            signer: mock_signer,
+        };
+
+        let prepared = evm_transaction.prepare_transaction(test_tx).await.unwrap();
+        let signed = *signed_gas_limit.lock().unwrap();
+        (prepared, signed)
+    }
+
+    #[tokio::test]
+    async fn test_prepare_arbitrum_noop_keeps_affordable_buffer() {
+        let (tx, signed_gas_limit) = prepare_buffered_arbitrum_noop(38_500).await;
+        assert_eq!(tx.status, TransactionStatus::Sent);
+        assert_eq!(signed_gas_limit, Some(38_500));
+    }
+
+    #[tokio::test]
+    async fn test_prepare_arbitrum_noop_falls_back_to_estimate_when_buffer_unaffordable() {
+        let (tx, signed_gas_limit) = prepare_buffered_arbitrum_noop(36_000).await;
+        assert_eq!(tx.status, TransactionStatus::Sent);
+        assert_eq!(signed_gas_limit, Some(35_000));
+    }
+
+    #[tokio::test]
+    async fn test_prepare_arbitrum_noop_fails_when_estimate_unaffordable() {
+        let (tx, signed_gas_limit) = prepare_buffered_arbitrum_noop(30_000).await;
+        assert_eq!(tx.status, TransactionStatus::Failed);
+        assert_eq!(signed_gas_limit, None);
     }
 
     #[tokio::test]
