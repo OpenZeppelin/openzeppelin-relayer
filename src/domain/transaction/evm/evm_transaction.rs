@@ -48,7 +48,7 @@ use crate::{
         provider::{EvmProvider, EvmProviderTrait, ProviderError},
         signer::{EvmSigner, Signer},
     },
-    utils::{calculate_scheduled_timestamp, get_evm_default_gas_limit_for_tx},
+    utils::calculate_scheduled_timestamp,
 };
 
 use super::PriceParams;
@@ -1137,20 +1137,15 @@ where
                     evm_data.gas_limit = Some(estimated_gas_limit);
                 }
                 Err(estimation_error) => {
-                    error!(
+                    // A guessed limit can run out of gas on-chain. No nonce is assigned
+                    // yet, so fail the prepare step and let the job retry.
+                    warn!(
                         tx_id = %tx.id,
                         relayer_id = %tx.relayer_id,
                         error = ?estimation_error,
-                        "failed to estimate gas limit"
+                        "failed to estimate gas limit, will retry"
                     );
-
-                    let default_gas_limit = get_evm_default_gas_limit_for_tx(&evm_data);
-                    debug!(
-                        tx_id = %tx.id,
-                        gas_limit = %default_gas_limit,
-                        "fallback to default gas limit"
-                    );
-                    evm_data.gas_limit = Some(default_gas_limit);
+                    return Err(estimation_error);
                 }
             }
         } else {
@@ -3803,6 +3798,182 @@ mod tests {
         } else {
             panic!("Expected EVM network data");
         }
+    }
+
+    /// Builds a pending contract call without a gas limit or nonce.
+    fn create_tx_requiring_gas_estimation() -> TransactionRepoModel {
+        let mut tx = create_test_transaction();
+        if let NetworkTransactionData::Evm(ref mut evm_data) = tx.network_data {
+            evm_data.data = Some("0x12345678".to_string());
+            evm_data.gas_limit = None;
+            evm_data.nonce = None;
+        }
+        tx
+    }
+
+    #[tokio::test]
+    async fn test_prepare_transaction_returns_error_when_gas_estimation_fails() {
+        let mut mock_transaction = MockTransactionRepository::new();
+        let mut mock_provider = MockEvmProviderTrait::new();
+        let mut mock_signer = MockSigner::new();
+        let mut mock_job_producer = MockJobProducerTrait::new();
+        let mut mock_price_calculator = MockPriceCalculator::new();
+        let mut counter_service = MockTransactionCounterTrait::new();
+
+        mock_provider
+            .expect_estimate_gas()
+            .times(1)
+            .returning(|_| Box::pin(async { Err(ProviderError::Timeout) }));
+
+        // Nothing may be priced, stored, signed or sent without a gas limit.
+        mock_price_calculator
+            .expect_get_transaction_price_params()
+            .times(0);
+        counter_service.expect_get_and_increment().times(0);
+        mock_transaction.expect_partial_update_if_version().times(0);
+        mock_signer.expect_sign_transaction().times(0);
+        mock_job_producer
+            .expect_produce_submit_transaction_job()
+            .times(0);
+
+        let transaction = EvmRelayerTransaction::new(
+            create_test_relayer(),
+            mock_provider,
+            Arc::new(MockRelayerRepository::new()),
+            Arc::new(default_mock_network()),
+            Arc::new(mock_transaction),
+            Arc::new(counter_service),
+            Arc::new(mock_job_producer),
+            mock_price_calculator,
+            mock_signer,
+        )
+        .unwrap();
+
+        let error = transaction
+            .prepare_transaction(create_tx_requiring_gas_estimation())
+            .await
+            .expect_err("a failed gas estimate must fail the prepare step");
+
+        assert!(
+            matches!(&error, TransactionError::UnexpectedError(msg) if msg.contains("Failed to estimate gas")),
+            "unexpected error: {error:?}"
+        );
+        assert!(error.is_transient(), "the job must be able to retry");
+    }
+
+    #[tokio::test]
+    async fn test_prepare_transaction_retry_uses_estimate_after_failed_estimation() {
+        let mut mock_transaction = MockTransactionRepository::new();
+        let mut mock_provider = MockEvmProviderTrait::new();
+        let mut mock_signer = MockSigner::new();
+        let mut mock_job_producer = MockJobProducerTrait::new();
+        let mut mock_price_calculator = MockPriceCalculator::new();
+        let mut counter_service = MockTransactionCounterTrait::new();
+        let test_tx = create_tx_requiring_gas_estimation();
+
+        // The first estimate fails, the retry needs more than the old 200k default.
+        let mut attempts = 0;
+        mock_provider
+            .expect_estimate_gas()
+            .times(2)
+            .returning(move |_| {
+                attempts += 1;
+                let result = if attempts == 1 {
+                    Err(ProviderError::Timeout)
+                } else {
+                    Ok(500_000)
+                };
+                Box::pin(ready(result))
+            });
+        mock_provider
+            .expect_get_balance()
+            .times(1)
+            .returning(|_| Box::pin(ready(Ok(U256::from(2000000000000000000u128)))));
+
+        mock_price_calculator
+            .expect_get_transaction_price_params()
+            .times(1)
+            .returning(|_, _| {
+                Ok(PriceParams {
+                    gas_price: Some(20_000_000_000),
+                    max_fee_per_gas: None,
+                    max_priority_fee_per_gas: None,
+                    is_min_bumped: None,
+                    extra_fee: None,
+                    total_cost: U256::from(1000000000000000000u128),
+                })
+            });
+        counter_service
+            .expect_get_and_increment()
+            .times(1)
+            .returning(|_, _| Box::pin(ready(Ok(42))));
+        mock_signer
+            .expect_sign_transaction()
+            .times(1)
+            .returning(|_| {
+                Box::pin(ready(Ok(
+                    crate::domain::relayer::SignTransactionResponse::Evm(
+                        crate::domain::relayer::SignTransactionResponseEvm {
+                            hash: "0xhash".to_string(),
+                            signature: crate::models::EvmTransactionDataSignature {
+                                r: "r".to_string(),
+                                s: "s".to_string(),
+                                v: 1,
+                                sig: "0xsignature".to_string(),
+                            },
+                            raw: vec![1, 2, 3],
+                        },
+                    ),
+                )))
+            });
+        mock_job_producer
+            .expect_produce_submit_transaction_job()
+            .times(1)
+            .returning(|_, _| Box::pin(ready(Ok(()))));
+        mock_job_producer
+            .expect_produce_send_notification_job()
+            .returning(|_, _| Box::pin(ready(Ok(()))));
+
+        let fresh_tx = test_tx.clone();
+        mock_transaction
+            .expect_get_by_id_on_primary()
+            .returning(move |_| Ok(fresh_tx.clone()));
+        let mut stored_tx = test_tx.clone();
+        mock_transaction
+            .expect_partial_update_if_version()
+            .times(2)
+            .returning(move |_, _, update| {
+                stored_tx.apply_partial_update(update);
+                Ok(stored_tx.clone())
+            });
+
+        let transaction = EvmRelayerTransaction::new(
+            create_test_relayer(),
+            mock_provider,
+            Arc::new(MockRelayerRepository::new()),
+            Arc::new(default_mock_network()),
+            Arc::new(mock_transaction),
+            Arc::new(counter_service),
+            Arc::new(mock_job_producer),
+            mock_price_calculator,
+            mock_signer,
+        )
+        .unwrap();
+
+        assert!(transaction
+            .prepare_transaction(test_tx.clone())
+            .await
+            .is_err());
+
+        let prepared_tx = transaction
+            .prepare_transaction(test_tx)
+            .await
+            .expect("the retry should succeed");
+
+        assert_eq!(prepared_tx.status, TransactionStatus::Sent);
+        let evm_data = prepared_tx.network_data.get_evm_transaction_data().unwrap();
+        // 500_000 plus the 10% buffer
+        assert_eq!(evm_data.gas_limit, Some(550_000));
     }
 
     #[test]
