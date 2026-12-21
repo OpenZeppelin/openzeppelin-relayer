@@ -550,7 +550,9 @@ where
         }
 
         let evm_data = tx.network_data.get_evm_transaction_data()?;
-        if is_noop(&evm_data) {
+        // A Pending record without a nonce fills no gap, so the prepare timeout applies.
+        let awaiting_nonce = tx.status == TransactionStatus::Pending && evm_data.nonce.is_none();
+        if is_noop(&evm_data) && !awaiting_nonce {
             return Ok((false, None));
         }
 
@@ -3062,6 +3064,53 @@ pub(super) mod tests {
                 reason.unwrap().contains("Pending state"),
                 "Reason should mention Pending state"
             );
+        }
+
+        /// Builds a Pending self-transfer with NOOP fields, older than the prepare timeout.
+        fn make_stale_pending_self_transfer(nonce: Option<u64>) -> TransactionRepoModel {
+            let mut tx = make_test_transaction(TransactionStatus::Pending);
+            tx.created_at = (Utc::now() - Duration::minutes(3)).to_rfc3339();
+            if let NetworkTransactionData::Evm(ref mut evm_data) = tx.network_data {
+                evm_data.to = Some(evm_data.from.clone());
+                evm_data.value = U256::from(0);
+                evm_data.data = Some("0x".to_string());
+                evm_data.speed = Some(Speed::Fast);
+                evm_data.gas_limit = None;
+                evm_data.nonce = nonce;
+                assert!(is_noop(evm_data));
+            }
+            tx
+        }
+
+        #[tokio::test]
+        async fn test_pending_self_transfer_without_nonce_times_out() {
+            let mut mocks = default_test_mocks();
+            mocks
+                .network_repo
+                .expect_get_by_chain_id()
+                .returning(|_, _| Ok(Some(create_test_network_model())));
+
+            let evm_transaction = make_test_evm_relayer_transaction(create_test_relayer(), mocks);
+            let (res, reason) = evm_transaction
+                .should_noop(&make_stale_pending_self_transfer(None))
+                .await
+                .unwrap();
+
+            assert!(res, "a self-transfer without a nonce must time out");
+            assert!(reason.unwrap().contains("Pending state"));
+        }
+
+        #[tokio::test]
+        async fn test_pending_noop_with_nonce_does_not_time_out() {
+            let evm_transaction =
+                make_test_evm_relayer_transaction(create_test_relayer(), default_test_mocks());
+            let (res, reason) = evm_transaction
+                .should_noop(&make_stale_pending_self_transfer(Some(7)))
+                .await
+                .unwrap();
+
+            assert!(!res, "a NOOP holding a nonce must stay exempt");
+            assert!(reason.is_none());
         }
 
         #[tokio::test]
