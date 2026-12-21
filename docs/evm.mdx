@@ -135,16 +135,9 @@ Enable or disable automatic gas limit estimation:
 
 When disabled, gas limits must be provided explicitly in transaction requests.
 
-The relayer uses a two-tier approach for gas limit estimation:
+When a request has no gas limit, the relayer calls the RPC `eth_estimateGas` method and increases the result by 10% as a safety buffer.
 
-1. **_Primary Method_**: Uses the RPC `estimate_gas` method to calculate gas requirements
-   - The estimated value is increased by 10% as a safety buffer
-   - Provides accurate estimates for most transaction types
-2. **_Fallback Method_**: When RPC estimation fails, default gas limits are applied based on transaction type:
-   - **_Simple ETH transfer_** (no data): 21,000 gas
-   - **_ERC20 transfer_** (`0xa9059cbb`): 65,000 gas
-   - **_ERC721/ERC20 transferFrom_** (`0x23b872dd`): 80,000 gas
-   - **_Complex contracts_** (all other function calls): 200,000 gas
+If the estimation fails, the relayer does not send the transaction. It stays `pending` while the relayer retries, and is marked `failed` if it cannot be prepared within about 2 minutes. This also applies to calls that would revert, because they cannot be estimated. To skip estimation, set `gas_limit` in the request.
 
 <Callout>
 
