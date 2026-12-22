@@ -533,6 +533,51 @@ async fn pending_timeout_with_nonce_heals() {
     assert_eq!(jobs.request.load(Ordering::SeqCst), 0);
 }
 
+/// The timeout must show why the transaction was never prepared.
+#[tokio::test]
+async fn pending_timeout_without_gas_limit_reports_estimation_error() {
+    let repo = Arc::new(InMemoryTransactionRepository::new());
+    let jobs = Jobs::default();
+    let mut tx = pending_tx(Some(7), Duration::seconds(125));
+    if let NetworkTransactionData::Evm(ref mut d) = tx.network_data {
+        d.gas_limit = None;
+    }
+    repo.create(tx.clone()).await.unwrap();
+    let mut p = block_ok();
+    p.expect_estimate_gas().times(1).returning(|_| {
+        Box::pin(std::future::ready(Err(
+            crate::services::provider::ProviderError::RpcErrorCode {
+                code: 3,
+                message: "execution reverted: not allowed".to_string(),
+                data: None,
+            },
+        )))
+    });
+    let e = evm(
+        repo.clone(),
+        Arc::new(InMemoryTransactionCounter::new()),
+        p,
+        MockSigner::new(),
+        &jobs,
+    );
+
+    let r = e.handle_pending_state(tx).await.unwrap();
+
+    assert_eq!(r.status, TransactionStatus::Failed);
+    let reason = r.status_reason.unwrap();
+    assert!(reason.contains("Pending state"), "{reason}");
+    assert!(
+        reason.contains("execution reverted: not allowed"),
+        "{reason}"
+    );
+    assert!(!reason.contains("NOOP"), "{reason}");
+    assert_eq!(
+        *jobs.health_hints.lock().unwrap(),
+        vec![Some("7".to_string())],
+        "the held nonce is repaired"
+    );
+}
+
 #[tokio::test]
 async fn char_pending_gap_fill_noop_never_times_out() {
     let repo = Arc::new(InMemoryTransactionRepository::new());

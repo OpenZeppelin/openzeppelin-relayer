@@ -137,7 +137,9 @@ When disabled, gas limits must be provided explicitly in transaction requests.
 
 When a request has no gas limit, the relayer calls the RPC `eth_estimateGas` method and increases the result by 10% as a safety buffer.
 
-If the estimation fails, the relayer does not send the transaction. It stays `pending` while the relayer retries, and is marked `failed` if it cannot be prepared within about 2 minutes. This also applies to calls that would revert, because they cannot be estimated. To skip estimation, set `gas_limit` in the request.
+If the estimation fails, the relayer does not send the transaction. It stays `pending` while the relayer retries, and is marked `failed` if it cannot be prepared within about 2 minutes. The `status_reason` then includes the estimation error, such as the revert reason. This also applies to calls that would revert, because they cannot be estimated. If the relayer balance cannot cover the transaction value, the transaction is marked `failed` immediately. To skip estimation, set `gas_limit` in the request.
+
+Set an explicit `gas_limit` for a call that depends on an earlier transaction, such as a `transferFrom` after an `approve`. Until the earlier transaction is mined, the estimate can fail, and requests sent later can take the lower nonces.
 
 <Callout>
 
