@@ -1,0 +1,110 @@
+---
+# Runs the integration tests against a real relayer on the runner: Redis, Anvil and
+# the relayer, no testnet and no secrets, so it also works for pull requests from
+# forks. integration-tests.yaml covers testnets and KMS.
+name: E2E
+on:
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+    paths-ignore:
+      - docs/**
+      - '**.md'
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - docs/**
+      - '**.md'
+  schedule:
+    - cron: 0 5 * * 1  # Mondays: check that the scenarios still notice broken code
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  # On main every commit gets a result, so a regression points at one commit.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  # Debug info would need more disk than the runner has.
+  CARGO_PROFILE_DEV_DEBUG: 0
+jobs:
+  e2e:
+    name: E2E (${{ matrix.storage }})
+    if: ${{ github.event_name != 'schedule' && github.event.pull_request.draft != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        storage:
+          - in_memory
+          - redis
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1  # v2.21.1
+        with:
+          egress-policy: audit
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
+        with:
+          node-version: '24'
+      - name: Prepare
+        uses: ./.github/actions/prepare
+      - name: Install the local stack
+        run: |
+          sudo apt-get install -y redis-server
+          npm install --global --ignore-scripts pnpm@10 @foundry-rs/anvil@1.7.1 @foundry-rs/cast@1.7.1
+      - name: Run the tests
+        run: scripts/run-e2e.sh --storage "$STORAGE"
+        env:
+          STORAGE: ${{ matrix.storage }}
+      - name: Upload logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: e2e-logs-${{ matrix.storage }}
+          path: target/e2e/${{ matrix.storage }}/*.log
+          retention-days: 7
+  controls:
+    name: Negative controls
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1  # v2.21.1
+        with:
+          egress-policy: audit
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
+        with:
+          node-version: '24'
+      - name: Prepare
+        uses: ./.github/actions/prepare
+      - name: Install the local stack
+        run: |
+          sudo apt-get install -y redis-server
+          npm install --global --ignore-scripts pnpm@10 @foundry-rs/anvil@1.7.1 @foundry-rs/cast@1.7.1
+      - name: Run the controls
+        run: scripts/run-e2e-controls.sh
+      - name: Upload logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: e2e-controls-logs
+          path: target/e2e-controls/logs
+          retention-days: 7

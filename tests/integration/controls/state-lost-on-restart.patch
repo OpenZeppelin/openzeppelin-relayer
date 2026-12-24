@@ -1,0 +1,16 @@
+Breaks: a restart forgets stored transactions
+Caught by: scenarios::in_flight::transactions_in_flight_survive_a_crash
+Storage: redis
+
+diff --git a/src/config/server_config.rs b/src/config/server_config.rs
+index 2c49810..074459f 100644
+--- a/src/config/server_config.rs
++++ b/src/config/server_config.rs
+@@ -583,6 +583,7 @@ impl ServerConfig {
+     /// Gets the reset storage on start setting from environment variable or default
+     pub fn get_reset_storage_on_start() -> bool {
+         env::var("RESET_STORAGE_ON_START")
++            .map(|_| "true".to_string())
+             .map(|v| v.to_lowercase() == "true")
+             .unwrap_or(false)
+     }
