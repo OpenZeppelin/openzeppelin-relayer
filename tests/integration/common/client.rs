@@ -50,6 +50,16 @@ pub fn expect_status<T: std::fmt::Debug>(result: Result<T>, expected: StatusCode
     failure.body.clone()
 }
 
+/// Client for requests that [`RelayerClient`] cannot make, such as a wrong key or a
+/// malformed body. Ignores proxy settings, because the relayer usually runs locally.
+pub fn raw_http_client() -> HttpClient {
+    HttpClient::builder()
+        .no_proxy()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .expect("HTTP client")
+}
+
 /// HTTP client for OpenZeppelin Relayer API
 #[derive(Debug, Clone)]
 pub struct RelayerClient {

@@ -35,6 +35,14 @@ done
 
 field() { sed -n "s/^$2: //p" "$controls/$1.patch" | head -n 1; }
 
+for name in "${names[@]}"; do
+  [[ -n "$(field "$name" Breaks)" && -n "$(field "$name" 'Caught by')" &&
+    "$(field "$name" Storage)" =~ ^(in_memory|redis)$ ]] || {
+    echo "$name.patch needs the headers Breaks, Caught by and Storage (in_memory or redis)" >&2
+    exit 1
+  }
+done
+
 cleanup() { git -C "$root" worktree remove --force "$tree" 2>/dev/null || true; }
 trap cleanup EXIT
 cleanup
@@ -52,22 +60,21 @@ run() {
 }
 
 # On the real code every scenario must pass, otherwise a failure proves nothing.
-declare -A baseline
+broken_baselines=" "  # a string, because macOS ships a bash without associative arrays
 for storage in in_memory redis; do
   scenarios=()
   for name in "${names[@]}"; do
     if [[ "$(field "$name" Storage)" == "$storage" ]]; then scenarios+=("$(field "$name" 'Caught by')"); fi
   done
   [[ ${#scenarios[@]} -eq 0 ]] && continue
-  baseline[$storage]=pass
-  run "baseline-$storage" "$storage" "${scenarios[@]}" || baseline[$storage]=fail
+  run "baseline-$storage" "$storage" "${scenarios[@]}" || broken_baselines+="$storage "
 done
 
 failed=0
 for name in "${names[@]}"; do
   storage="$(field "$name" Storage)"
   scenario="$(field "$name" 'Caught by')"
-  if [[ "${baseline[$storage]}" == fail ]]; then
+  if [[ "$broken_baselines" == *" $storage "* ]]; then
     verdict="NOT RUN"
     note="fails without the patch too, see baseline-$storage.log"
   elif ! git -C "$tree" apply "$controls/$name.patch" 2>"$work/logs/$name.log"; then

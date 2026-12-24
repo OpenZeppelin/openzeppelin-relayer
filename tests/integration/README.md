@@ -51,7 +51,7 @@ cast wallet import anvil-test.json \
   --keystore-dir tests/integration/config/local/keys \
   --unsafe-password "test"
 
-# 2. Copy and configure environment (any API key works, KEYSTORE_PASSPHRASE=test)
+# 2. Copy and configure environment (any API key of 32 or more characters works, KEYSTORE_PASSPHRASE=test)
 cp .env.integration.example .env.integration
 
 # 3. Run tests

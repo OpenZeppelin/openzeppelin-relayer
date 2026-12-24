@@ -4,7 +4,7 @@
 //! through the API, producing valid signatures.
 
 use crate::integration::common::{
-    client::RelayerClient,
+    client::{raw_http_client, RelayerClient},
     context::{is_evm_network, run_multi_network_test},
     evm_helpers::setup_test_relayer,
 };
@@ -133,7 +133,7 @@ async fn run_rpc_passthrough_test(
     let api_key = std::env::var("API_KEY").expect("API_KEY must be set");
 
     let url = format!("{}/api/v1/relayers/{}/rpc", base_url, relayer.id);
-    let response = reqwest::Client::new()
+    let response = raw_http_client()
         .post(&url)
         .header("Authorization", format!("Bearer {}", api_key))
         .json(&serde_json::json!({

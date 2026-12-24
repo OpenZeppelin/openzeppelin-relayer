@@ -3,7 +3,10 @@
 //! Tests for the network REST API endpoints including listing, retrieving,
 //! and updating network configurations.
 
-use crate::integration::common::client::{expect_status, RelayerClient};
+use crate::integration::common::{
+    client::{expect_status, RelayerClient},
+    missing_prerequisite,
+};
 use openzeppelin_relayer::models::{RpcConfig, UpdateNetworkRequest};
 use reqwest::StatusCode;
 use serial_test::serial;
@@ -195,7 +198,8 @@ async fn test_update_network_rpc_urls_simple_format() {
     let network = match find_unused_network(&client).await {
         Ok(Some(network)) => network,
         Ok(None) => {
-            return; // Skip test if all networks are in use
+            missing_prerequisite("every network is used by a relayer");
+            return;
         }
         Err(e) => {
             panic!("Failed to find network: {}", e);
@@ -283,7 +287,8 @@ async fn test_update_network_rpc_urls_extended_format() {
     let network = match find_unused_network(&client).await {
         Ok(Some(network)) => network,
         Ok(None) => {
-            return; // Skip test if all networks are in use
+            missing_prerequisite("every network is used by a relayer");
+            return;
         }
         Err(e) => {
             panic!("Failed to find network: {}", e);

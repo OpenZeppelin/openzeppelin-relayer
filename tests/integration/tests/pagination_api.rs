@@ -1,6 +1,6 @@
 //! Pagination boundary integration tests.
 
-use crate::integration::common::client::RelayerClient;
+use crate::integration::common::client::{raw_http_client, RelayerClient};
 use reqwest::StatusCode;
 use serde_json::Value;
 use serial_test::serial;
@@ -16,7 +16,7 @@ fn api_key() -> String {
 
 async fn get_paginated(path: &str, page: u32, per_page: u32) -> (StatusCode, String) {
     let url = format!("{}{}?page={}&per_page={}", base_url(), path, page, per_page);
-    let response = reqwest::Client::new()
+    let response = raw_http_client()
         .get(&url)
         .header("Authorization", format!("Bearer {}", api_key()))
         .send()
@@ -81,12 +81,18 @@ async fn test_pagination_rejects_zero() {
 
 #[tokio::test]
 #[serial]
-async fn test_pagination_caps_large_values() {
+async fn test_pagination_accepts_large_values() {
     let Some(_client) = RelayerClient::from_env_or_skip().await else {
         return;
     };
     for endpoint in ENDPOINTS {
-        for (page, per_page) in [(1, 10_000), (999_999, 2)] {
+        // The last two overflow a u32 when multiplied.
+        for (page, per_page) in [
+            (1, 10_000),
+            (999_999, 2),
+            (65_537, 65_536),
+            (u32::MAX, u32::MAX),
+        ] {
             let (status, body) = get_paginated(endpoint, page, per_page).await;
             assert_eq!(status, StatusCode::OK, "{endpoint}: {body}");
             assert_pagination_success_shape(&body);

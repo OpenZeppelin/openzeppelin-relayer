@@ -1,6 +1,6 @@
 //! Authorization and permission integration tests for mutable endpoints.
 
-use crate::integration::common::client::RelayerClient;
+use crate::integration::common::client::{raw_http_client, RelayerClient};
 use reqwest::{Method, StatusCode};
 use serial_test::serial;
 use std::env;
@@ -130,7 +130,7 @@ async fn test_mutable_endpoints_require_authorization_header() {
     let Some(_client) = RelayerClient::from_env_or_skip().await else {
         return;
     };
-    let http = reqwest::Client::new();
+    let http = raw_http_client();
     let mut failures = Vec::new();
 
     for endpoint in mutable_endpoints() {
@@ -156,7 +156,7 @@ async fn test_mutable_endpoints_reject_invalid_token() {
     let Some(_client) = RelayerClient::from_env_or_skip().await else {
         return;
     };
-    let http = reqwest::Client::new();
+    let http = raw_http_client();
     let mut failures = Vec::new();
 
     for endpoint in mutable_endpoints() {

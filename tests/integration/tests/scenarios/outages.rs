@@ -83,10 +83,10 @@ async fn transaction_that_expired_during_an_outage_is_never_sent() {
 
     node.set_fault(Fault::Unavailable);
     let mut request = transfer(&recipient, 17);
-    let valid_until = chrono::Utc::now() + chrono::Duration::seconds(4);
+    let valid_until = chrono::Utc::now() + chrono::Duration::seconds(8);
     request["valid_until"] = valid_until.to_rfc3339().into();
     let sent = relayer.send(request).await;
-    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
     node.set_fault(Fault::None);
 
     // An empty transaction to the relayer itself uses up the nonce, so `confirmed`

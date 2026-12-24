@@ -2,7 +2,10 @@
 //!
 //! Covers POST/GET plugin call routes.
 
-use crate::integration::common::{client::RelayerClient, missing_prerequisite};
+use crate::integration::common::{
+    client::{raw_http_client, RelayerClient},
+    missing_prerequisite,
+};
 use reqwest::StatusCode;
 use serde_json::Value;
 use serial_test::serial;
@@ -376,7 +379,7 @@ async fn test_plugin_call_post_invalid_json_payload() {
     let api_key = env::var("API_KEY").expect("API_KEY should be set for integration tests");
     let url = format!("{}/api/v1/plugins/{}/call", test_base_url(), E2E_PLUGIN_ID);
 
-    let response = reqwest::Client::new()
+    let response = raw_http_client()
         .post(&url)
         .header("Authorization", format!("Bearer {}", api_key))
         .header("Content-Type", "application/json")

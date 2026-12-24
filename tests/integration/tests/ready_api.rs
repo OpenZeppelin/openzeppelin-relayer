@@ -18,10 +18,9 @@ async fn test_ready_endpoint_status_code() {
         .await
         .expect("Ready endpoint request failed");
 
-    assert!(
-        response.http_status == 200 || response.http_status == 503,
-        "Ready endpoint should return 200 or 503, got {}",
-        response.http_status
+    assert_eq!(
+        response.http_status, 200,
+        "the relayer under test should be ready"
     );
 }
 

@@ -1,11 +1,10 @@
-//! API key permission enforcement integration tests
+//! API key integration tests
 //!
-//! Validates that API keys with restricted permissions are properly enforced:
-//! - A key with only read permissions cannot mutate resources
-//! - A key with specific permissions can access allowed endpoints
-//! - An invalid/revoked key is rejected
+//! Checks that created keys are listed with their permissions and that an invalid or
+//! empty key is rejected. The relayer only accepts the key from its `API_KEY`
+//! variable, so permissions of created keys are stored but not enforced yet.
 
-use crate::integration::common::client::RelayerClient;
+use crate::integration::common::client::{raw_http_client, RelayerClient};
 use serial_test::serial;
 use std::env;
 
@@ -18,7 +17,7 @@ async fn request_with_key(
     body: Option<serde_json::Value>,
 ) -> (u16, String) {
     let url = format!("{}{}", base_url, path);
-    let client = reqwest::Client::new();
+    let client = raw_http_client();
     let builder = match method {
         "GET" => client.get(&url),
         "POST" => client.post(&url),
