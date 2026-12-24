@@ -174,7 +174,7 @@ enum HistoricalHashRecovery {
 
 /// Caps an overlong revert-data hex string to [`MAX_REVERT_DATA_HEX_LEN`], appending a marker so
 /// consumers can tell the payload was clipped. The hex is ASCII, so slicing on a byte index is safe.
-fn truncate_revert_hex(hex: &str) -> String {
+pub(super) fn truncate_revert_hex(hex: &str) -> String {
     if hex.len() <= MAX_REVERT_DATA_HEX_LEN {
         return hex.to_string();
     }
@@ -550,7 +550,11 @@ where
         }
 
         let evm_data = tx.network_data.get_evm_transaction_data()?;
-        if is_noop(&evm_data) {
+        // `make_noop` always sets a gas limit, so a Pending record without a nonce or a
+        // gas limit is a user's self-transfer, not a gap filler. The prepare timeout applies.
+        let awaiting_prepare = tx.status == TransactionStatus::Pending
+            && (evm_data.nonce.is_none() || evm_data.gas_limit.is_none());
+        if is_noop(&evm_data) && !awaiting_prepare {
             return Ok((false, None));
         }
 
@@ -602,14 +606,14 @@ where
             let age = Utc::now().signed_duration_since(created_time);
             if age > get_evm_prepare_timeout() {
                 let reason = format!(
-                    "Transaction in Pending state for over {} minutes. Replacing with NOOP.",
+                    "Transaction in Pending state for over {} minutes.",
                     get_evm_prepare_timeout().num_minutes()
                 );
                 debug!(
                     tx_id = %tx.id,
                     relayer_id = %tx.relayer_id,
                     reason = %reason,
-                    "replacing transaction with NOOP"
+                    "pending transaction timed out"
                 );
                 return Ok((true, Some(reason)));
             }
@@ -927,6 +931,35 @@ where
         Ok(updated_tx)
     }
 
+    /// Adds the gas estimation error, if there is one, to the failure reason of a
+    /// Pending transaction that never got a gas limit.
+    ///
+    /// The estimate runs again here instead of being stored by each failed prepare:
+    /// `status_reason` cannot be cleared, so a stored error would stay on a
+    /// transaction that a later retry sends successfully.
+    async fn with_gas_estimation_error(
+        &self,
+        tx: &TransactionRepoModel,
+        reason: Option<String>,
+    ) -> Result<Option<String>, TransactionError> {
+        let evm_data = tx.network_data.get_evm_transaction_data()?;
+        if evm_data.gas_limit.is_some() {
+            return Ok(reason);
+        }
+        let error = match self
+            .estimate_tx_gas_limit(&evm_data, &self.relayer().policies.get_evm_policy())
+            .await
+        {
+            Ok(_) => return Ok(reason),
+            Err(TransactionError::UnexpectedError(msg)) => msg,
+            Err(e) => e.to_string(),
+        };
+        Ok(Some(match reason {
+            Some(reason) => format!("{reason} {error}"),
+            None => error,
+        }))
+    }
+
     /// Handles transactions in the Pending state.
     async fn handle_pending_state(
         &self,
@@ -934,6 +967,7 @@ where
     ) -> Result<TransactionRepoModel, TransactionError> {
         let (should_noop, reason) = self.should_noop(&tx).await?;
         if should_noop {
+            let reason = self.with_gas_estimation_error(&tx, reason).await?;
             // A prior prepare can have stored a nonce. The guarded write schedules its repair.
             debug!(
                 tx_id = %tx.id,
@@ -2909,6 +2943,7 @@ pub(super) mod tests {
     // Tests for `should_noop`
     mod should_noop_tests {
         use super::*;
+        use crate::domain::transaction::evm::is_noop;
 
         #[tokio::test]
         async fn test_expired_transaction_triggers_noop() {
@@ -3062,6 +3097,76 @@ pub(super) mod tests {
                 reason.unwrap().contains("Pending state"),
                 "Reason should mention Pending state"
             );
+        }
+
+        /// Builds a Pending self-transfer with NOOP fields, older than the prepare timeout.
+        fn make_stale_pending_self_transfer(
+            nonce: Option<u64>,
+            gas_limit: Option<u64>,
+        ) -> TransactionRepoModel {
+            let mut tx = make_test_transaction(TransactionStatus::Pending);
+            tx.created_at = (Utc::now() - Duration::minutes(3)).to_rfc3339();
+            if let NetworkTransactionData::Evm(ref mut evm_data) = tx.network_data {
+                evm_data.to = Some(evm_data.from.clone());
+                evm_data.value = U256::from(0);
+                evm_data.data = Some("0x".to_string());
+                evm_data.speed = Some(Speed::Fast);
+                evm_data.gas_limit = gas_limit;
+                evm_data.nonce = nonce;
+                assert!(is_noop(evm_data));
+            }
+            tx
+        }
+
+        #[tokio::test]
+        async fn test_pending_self_transfer_without_nonce_times_out() {
+            let mut mocks = default_test_mocks();
+            mocks
+                .network_repo
+                .expect_get_by_chain_id()
+                .returning(|_, _| Ok(Some(create_test_network_model())));
+
+            let evm_transaction = make_test_evm_relayer_transaction(create_test_relayer(), mocks);
+            let (res, reason) = evm_transaction
+                .should_noop(&make_stale_pending_self_transfer(None, None))
+                .await
+                .unwrap();
+
+            assert!(res, "a self-transfer without a nonce must time out");
+            assert!(reason.unwrap().contains("Pending state"));
+        }
+
+        /// Prepare stored a nonce, signing failed, then the user replaced the request
+        /// with a self-transfer without a gas limit.
+        #[tokio::test]
+        async fn test_pending_self_transfer_with_nonce_without_gas_limit_times_out() {
+            let mut mocks = default_test_mocks();
+            mocks
+                .network_repo
+                .expect_get_by_chain_id()
+                .returning(|_, _| Ok(Some(create_test_network_model())));
+
+            let evm_transaction = make_test_evm_relayer_transaction(create_test_relayer(), mocks);
+            let (res, reason) = evm_transaction
+                .should_noop(&make_stale_pending_self_transfer(Some(7), None))
+                .await
+                .unwrap();
+
+            assert!(res, "a replaced self-transfer must not hold its nonce");
+            assert!(reason.unwrap().contains("Pending state"));
+        }
+
+        #[tokio::test]
+        async fn test_pending_noop_with_nonce_does_not_time_out() {
+            let evm_transaction =
+                make_test_evm_relayer_transaction(create_test_relayer(), default_test_mocks());
+            let (res, reason) = evm_transaction
+                .should_noop(&make_stale_pending_self_transfer(Some(7), Some(21_000)))
+                .await
+                .unwrap();
+
+            assert!(!res, "a NOOP holding a nonce must stay exempt");
+            assert!(reason.is_none());
         }
 
         #[tokio::test]

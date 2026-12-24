@@ -656,10 +656,12 @@ impl EvmProviderTrait for EvmProvider {
 impl TryFrom<&EvmTransactionData> for TransactionRequest {
     type Error = TransactionError;
     fn try_from(tx: &EvmTransactionData) -> Result<Self, Self::Error> {
-        let to = match tx.to.as_ref() {
-            Some(address) => TxKind::Call(address.parse().map_err(|_| {
-                TransactionError::InvalidType("Invalid address format".to_string())
-            })?),
+        // Same conversion as signing: an empty `to` is a contract creation.
+        let to = match tx
+            .to_address()
+            .map_err(|_| TransactionError::InvalidType("Invalid address format".to_string()))?
+        {
+            Some(address) => TxKind::Call(address),
             None => TxKind::Create,
         };
 
@@ -1071,6 +1073,30 @@ mod tests {
 
         assert!(result.is_ok());
         assert_eq!(result.unwrap().to, Some(TxKind::Create));
+    }
+
+    #[test]
+    fn test_transaction_request_conversion_empty_to_is_contract_creation() {
+        let tx_data = EvmTransactionData {
+            from: "0x742d35Cc6634C0532925a3b844Bc454e4438f44e".to_string(),
+            to: Some(String::new()),
+            gas_price: Some(1000000000),
+            value: Uint::<256, 4>::from(0u64),
+            data: Some("0x6080604052348015600f57600080fd5b".to_string()),
+            nonce: Some(1),
+            chain_id: 1,
+            gas_limit: None,
+            hash: None,
+            signature: None,
+            speed: None,
+            max_fee_per_gas: None,
+            max_priority_fee_per_gas: None,
+            raw: None,
+        };
+
+        let request = TransactionRequest::try_from(&tx_data).unwrap();
+
+        assert_eq!(request.to, Some(TxKind::Create));
     }
 
     #[test]
