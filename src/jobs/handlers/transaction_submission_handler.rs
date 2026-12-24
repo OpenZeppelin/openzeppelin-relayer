@@ -15,7 +15,10 @@ use crate::{
         WORKER_TRANSACTION_CANCEL_RETRIES, WORKER_TRANSACTION_RESEND_RETRIES,
         WORKER_TRANSACTION_RESUBMIT_RETRIES, WORKER_TRANSACTION_SUBMIT_RETRIES,
     },
-    domain::{get_relayer_transaction, get_transaction_by_id_on_primary, Transaction},
+    domain::{
+        get_relayer_transaction, get_transaction_by_id_on_primary, transaction::is_final_state,
+        Transaction,
+    },
     jobs::{handle_result, Job, TransactionCommand, TransactionSend},
     metrics::{observe_processing_time, STAGE_SUBMISSION_QUEUE_DWELL, STAGE_SUBMIT_DURATION},
     models::DefaultAppState,
@@ -127,7 +130,13 @@ async fn handle_request(
                 status_reason = %reason,
                 "cancelling transaction"
             );
-            relayer_transaction.submit_transaction(transaction).await?;
+            // It can settle while the job is queued, and a retried job must not
+            // build a second NOOP.
+            if is_final_state(&transaction.status) || transaction.is_canceled == Some(true) {
+                info!(tx_id = %tx_id, status = ?transaction.status, "nothing left to cancel");
+            } else {
+                relayer_transaction.cancel_transaction(transaction).await?;
+            }
         }
         TransactionCommand::Resubmit => {
             debug!(
