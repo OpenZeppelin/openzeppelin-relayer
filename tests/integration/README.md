@@ -574,7 +574,7 @@ docker-compose -f docker-compose.integration.yml down -v --remove-orphans
 
 | Workflow                 | When                                   | What                                                     |
 | ------------------------ | -------------------------------------- | -------------------------------------------------------- |
-| `e2e.yaml`               | Pull requests and every push to `main` | `scripts/run-e2e.sh` with in-memory and Redis storage    |
+| `e2e.yaml`               | Pull requests labelled `run-e2e`, and every push to `main` | `scripts/run-e2e.sh` with in-memory and Redis storage    |
 | `e2e.yaml`               | Mondays, or started by hand            | Negative controls                                        |
 | `integration-tests.yaml` | Started by hand                        | Testnets with a KMS signer                               |
 

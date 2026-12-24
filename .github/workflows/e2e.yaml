@@ -2,6 +2,9 @@
 # Runs the integration tests against a real relayer on the runner: Redis, Anvil and
 # the relayer, no testnet and no secrets, so it also works for pull requests from
 # forks. integration-tests.yaml covers testnets and KMS.
+#
+# Pull requests run it only while they have the `run-e2e` label, which needs triage
+# access to add. Every push to main runs it.
 name: E2E
 on:
   pull_request:
@@ -12,6 +15,7 @@ on:
       - synchronize
       - reopened
       - ready_for_review
+      - labeled
     paths-ignore:
       - docs/**
       - '**.md'
@@ -27,7 +31,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  # Adding an unrelated label gets its own group, so it cannot cancel a run.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.action == 'labeled' && github.event.label.name != 'run-e2e' && github.run_id || github.ref }}
   # On main every commit gets a result, so a regression points at one commit.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
@@ -36,7 +41,11 @@ env:
 jobs:
   e2e:
     name: E2E (${{ matrix.storage }})
-    if: ${{ github.event_name != 'schedule' && github.event.pull_request.draft != true }}
+    if: >-
+      ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && !github.event.pull_request.draft &&
+      contains(github.event.pull_request.labels.*.name, 'run-e2e') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'run-e2e')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
