@@ -14,6 +14,14 @@ pub struct PaginationQuery {
     pub per_page: u32,
 }
 
+impl PaginationQuery {
+    /// Number of items before the requested page. Widened before multiplying:
+    /// `page * per_page` does not fit in a `u32` for large but valid requests.
+    pub fn offset(&self) -> usize {
+        (self.page.saturating_sub(1) as usize).saturating_mul(self.per_page as usize)
+    }
+}
+
 /// Pagination + optional status filter for listing transactions.
 #[derive(Debug, Deserialize, Clone, ToSchema)]
 pub struct TransactionListQuery {
@@ -122,6 +130,16 @@ mod tests {
                 "{qs} for a plain list"
             );
         }
+    }
+
+    #[test]
+    fn offset_does_not_overflow() {
+        let offset = |page, per_page| PaginationQuery { page, per_page }.offset();
+        assert_eq!(offset(1, 10), 0);
+        assert_eq!(offset(3, 10), 20);
+        // 65536 * 65536 is 2^32, which wraps to 0 in a u32.
+        assert_eq!(offset(65_537, 65_536), 1 << 32);
+        assert!(offset(u32::MAX, u32::MAX) > u32::MAX as usize);
     }
 
     #[test]

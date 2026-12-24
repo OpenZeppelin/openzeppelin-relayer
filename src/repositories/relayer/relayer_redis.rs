@@ -268,8 +268,10 @@ impl Repository<RelayerRepoModel, String> for RedisRelayerRepository {
                 .map_err(|e| self.map_redis_error(e, "list_paginated_members"))?;
 
             // A page past the end is empty, not an error.
-            let start = (((query.page - 1) * query.per_page) as usize).min(all_ids.len());
-            let end = (start + query.per_page as usize).min(all_ids.len());
+            let start = query.offset().min(all_ids.len());
+            let end = start
+                .saturating_add(query.per_page as usize)
+                .min(all_ids.len());
 
             (total, all_ids[start..end].to_vec())
             // Connection dropped here before nested call to avoid connection doubling

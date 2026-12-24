@@ -125,7 +125,7 @@ impl Repository<NotificationRepoModel, String> for InMemoryNotificationRepositor
         query: PaginationQuery,
     ) -> Result<PaginatedResult<NotificationRepoModel>, RepositoryError> {
         let total = self.count().await?;
-        let start = ((query.page - 1) * query.per_page) as usize;
+        let start = query.offset();
         let items: Vec<NotificationRepoModel> = self
             .store
             .lock()

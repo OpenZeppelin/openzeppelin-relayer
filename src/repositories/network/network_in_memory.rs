@@ -133,7 +133,7 @@ impl Repository<NetworkRepoModel, String> for InMemoryNetworkRepository {
         }
 
         let total = self.count().await?;
-        let start = ((query.page - 1) * query.per_page) as usize;
+        let start = query.offset();
 
         let items = Self::acquire_lock(&self.store)
             .await?

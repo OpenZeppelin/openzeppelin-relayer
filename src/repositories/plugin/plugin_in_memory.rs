@@ -112,7 +112,7 @@ impl PluginRepositoryTrait for InMemoryPluginRepository {
         }
 
         let total = self.count().await?;
-        let start = ((query.page - 1) * query.per_page) as usize;
+        let start = query.offset();
 
         let items = self
             .store

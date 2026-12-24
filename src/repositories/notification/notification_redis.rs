@@ -269,8 +269,10 @@ impl Repository<NotificationRepoModel, String> for RedisNotificationRepository {
                 .map_err(|e| self.map_redis_error(e, "list_paginated_notification_ids"))?;
 
             let total = all_notification_ids.len() as u64;
-            let start = ((query.page - 1) * query.per_page) as usize;
-            let end = (start + query.per_page as usize).min(all_notification_ids.len());
+            let start = query.offset();
+            let end = start
+                .saturating_add(query.per_page as usize)
+                .min(all_notification_ids.len());
 
             if start >= all_notification_ids.len() {
                 debug!(page = %query.page, total = %total, "page is beyond available data");
