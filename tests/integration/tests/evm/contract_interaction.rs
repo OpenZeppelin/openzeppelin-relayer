@@ -88,7 +88,7 @@ async fn run_contract_interaction_test(
             error!(
                 status = %failed_tx.status,
                 hash = ?failed_tx.hash,
-                error = ?failed_tx.error,
+                reason = ?failed_tx.status_reason,
                 "Transaction failed"
             );
         }

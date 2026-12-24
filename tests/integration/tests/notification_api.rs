@@ -3,10 +3,11 @@
 //! Tests for the notification REST API endpoints including creating, listing,
 //! retrieving, updating, and deleting notifications.
 
-use crate::integration::common::client::RelayerClient;
+use crate::integration::common::client::{expect_status, RelayerClient};
 use openzeppelin_relayer::models::{
     NotificationCreateRequest, NotificationType, NotificationUpdateRequest,
 };
+use reqwest::StatusCode;
 use serial_test::serial;
 
 // =============================================================================
@@ -338,16 +339,7 @@ async fn test_delete_notification() {
         .expect("Failed to delete notification");
 
     let result = client.get_notification(&id).await;
-    assert!(
-        result.is_err(),
-        "Should return an error for deleted notification"
-    );
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("404") || error_msg.contains("not found"),
-        "Error should indicate not found: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::NOT_FOUND);
 }
 
 // =============================================================================
@@ -364,16 +356,7 @@ async fn test_get_notification_not_found() {
 
     let result = client.get_notification("nonexistent-id").await;
 
-    assert!(
-        result.is_err(),
-        "Should return an error for non-existent notification"
-    );
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("404") || error_msg.contains("not found"),
-        "Error should indicate not found: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::NOT_FOUND);
 }
 
 /// Tests that creating a notification with an invalid URL returns 400
@@ -393,13 +376,7 @@ async fn test_create_notification_invalid_url() {
         })
         .await;
 
-    assert!(result.is_err(), "Should fail for invalid URL");
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("400") || error_msg.contains("URL"),
-        "Error should indicate bad request: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::BAD_REQUEST);
 }
 
 /// Tests that creating a notification with an invalid ID returns 400
@@ -419,13 +396,7 @@ async fn test_create_notification_invalid_id() {
         })
         .await;
 
-    assert!(result.is_err(), "Should fail for invalid ID");
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("400") || error_msg.contains("ID"),
-        "Error should indicate bad request: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::BAD_REQUEST);
 }
 
 /// Tests that creating a notification with a short signing key returns 400
@@ -445,13 +416,7 @@ async fn test_create_notification_short_signing_key() {
         })
         .await;
 
-    assert!(result.is_err(), "Should fail for short signing key");
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("400") || error_msg.contains("signing") || error_msg.contains("Signing"),
-        "Error should indicate bad request: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::BAD_REQUEST);
 }
 
 /// Tests that updating a non-existent notification returns 404
@@ -473,16 +438,7 @@ async fn test_update_notification_not_found() {
         )
         .await;
 
-    assert!(
-        result.is_err(),
-        "Should return an error for non-existent notification"
-    );
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("404") || error_msg.contains("not found"),
-        "Error should indicate not found: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::NOT_FOUND);
 }
 
 /// Tests that deleting a non-existent notification returns 404
@@ -495,14 +451,5 @@ async fn test_delete_notification_not_found() {
 
     let result = client.delete_notification("nonexistent-id").await;
 
-    assert!(
-        result.is_err(),
-        "Should return an error for non-existent notification"
-    );
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("404") || error_msg.contains("not found"),
-        "Error should indicate not found: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::NOT_FOUND);
 }

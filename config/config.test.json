@@ -34,6 +34,11 @@
       "config": {
         "suite": "integration"
       }
+    },
+    {
+      "id": "e2e-send",
+      "path": "plugins/examples/e2e-send.ts",
+      "timeout": 30
     }
   ]
 }

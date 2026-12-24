@@ -3,8 +3,9 @@
 //! Tests for the network REST API endpoints including listing, retrieving,
 //! and updating network configurations.
 
-use crate::integration::common::client::RelayerClient;
+use crate::integration::common::client::{expect_status, RelayerClient};
 use openzeppelin_relayer::models::{RpcConfig, UpdateNetworkRequest};
+use reqwest::StatusCode;
 use serial_test::serial;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -121,16 +122,7 @@ async fn test_get_network_not_found() {
     // Try to get a network that doesn't exist
     let result = client.get_network("nonexistent:network").await;
 
-    assert!(
-        result.is_err(),
-        "Should return an error for non-existent network"
-    );
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("404") || error_msg.contains("not found"),
-        "Error should indicate network not found: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::NOT_FOUND);
 }
 
 // =============================================================================
@@ -388,15 +380,7 @@ async fn test_update_network_empty_rpc_urls() {
 
     let result = client.update_network(network_id, update_request).await;
 
-    assert!(result.is_err(), "Should fail validation for empty RPC URLs");
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("400")
-            || error_msg.contains("validation")
-            || error_msg.contains("empty"),
-        "Error should indicate validation failure: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::BAD_REQUEST);
 }
 
 /// Tests updating a network with invalid RPC URL format
@@ -423,18 +407,7 @@ async fn test_update_network_invalid_rpc_url() {
 
     let result = client.update_network(network_id, update_request).await;
 
-    assert!(
-        result.is_err(),
-        "Should fail validation for invalid RPC URL"
-    );
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("400")
-            || error_msg.contains("validation")
-            || error_msg.contains("invalid"),
-        "Error should indicate validation failure: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::BAD_REQUEST);
 }
 
 /// Tests updating a non-existent network returns 404
@@ -454,16 +427,7 @@ async fn test_update_network_not_found() {
         .update_network("nonexistent:network", update_request)
         .await;
 
-    assert!(
-        result.is_err(),
-        "Should return an error for non-existent network"
-    );
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("404") || error_msg.contains("not found"),
-        "Error should indicate network not found: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::NOT_FOUND);
 }
 
 /// Tests updating a network with empty request (should fail)
@@ -488,11 +452,5 @@ async fn test_update_network_empty_request() {
 
     let result = client.update_network(network_id, update_request).await;
 
-    assert!(result.is_err(), "Should fail when no fields are provided");
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("400") || error_msg.contains("field") || error_msg.contains("required"),
-        "Error should indicate that at least one field is required: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::BAD_REQUEST);
 }

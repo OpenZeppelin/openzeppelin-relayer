@@ -3,7 +3,8 @@
 //! Tests for the signer REST API endpoints including creating, listing,
 //! retrieving, updating, and deleting signers.
 
-use crate::integration::common::client::RelayerClient;
+use crate::integration::common::client::{expect_status, RelayerClient};
+use reqwest::StatusCode;
 use serial_test::serial;
 
 // =============================================================================
@@ -284,16 +285,7 @@ async fn test_get_signer_not_found() {
 
     let result = client.get_signer("nonexistent-signer-id").await;
 
-    assert!(
-        result.is_err(),
-        "Should return an error for non-existent signer"
-    );
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("404") || error_msg.contains("not found"),
-        "Error should indicate not found: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::NOT_FOUND);
 }
 
 // =============================================================================
@@ -316,13 +308,7 @@ async fn test_update_signer_not_allowed() {
 
     let result = client.update_signer(&id, serde_json::json!({})).await;
 
-    assert!(result.is_err(), "Update should be rejected");
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("400") || error_msg.contains("not allowed"),
-        "Error should indicate updates not allowed: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::BAD_REQUEST);
 
     // Cleanup
     let _ = client.delete_signer(&id).await;
@@ -352,13 +338,7 @@ async fn test_delete_signer() {
         .expect("Failed to delete signer");
 
     let result = client.get_signer(&id).await;
-    assert!(result.is_err(), "Should return an error for deleted signer");
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("404") || error_msg.contains("not found"),
-        "Error should indicate not found: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::NOT_FOUND);
 }
 
 /// Tests that deleting a non-existent signer returns 404
@@ -371,16 +351,7 @@ async fn test_delete_signer_not_found() {
 
     let result = client.delete_signer("nonexistent-signer-id").await;
 
-    assert!(
-        result.is_err(),
-        "Should return an error for non-existent signer"
-    );
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("404") || error_msg.contains("not found"),
-        "Error should indicate not found: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::NOT_FOUND);
 }
 
 // =============================================================================
@@ -399,13 +370,7 @@ async fn test_create_signer_invalid_id() {
         .create_signer(local_signer_request(Some("invalid@id")))
         .await;
 
-    assert!(result.is_err(), "Should fail for invalid ID");
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("400") || error_msg.contains("ID"),
-        "Error should indicate bad request: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::BAD_REQUEST);
 }
 
 /// Tests that creating a local signer with an invalid hex key returns 400
@@ -427,13 +392,7 @@ async fn test_create_signer_invalid_hex_key() {
         }))
         .await;
 
-    assert!(result.is_err(), "Should fail for invalid hex key");
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("400") || error_msg.contains("hex") || error_msg.contains("Invalid"),
-        "Error should indicate bad request: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::BAD_REQUEST);
 }
 
 /// Tests that creating an AWS KMS signer with an empty key_id returns 400
@@ -456,13 +415,7 @@ async fn test_create_signer_empty_aws_key_id() {
         }))
         .await;
 
-    assert!(result.is_err(), "Should fail for empty key_id");
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("400") || error_msg.contains("Key ID") || error_msg.contains("empty"),
-        "Error should indicate bad request: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::BAD_REQUEST);
 }
 
 /// Tests that creating a signer with mismatched type and config returns 400
@@ -485,11 +438,5 @@ async fn test_create_signer_type_config_mismatch() {
         }))
         .await;
 
-    assert!(result.is_err(), "Should fail for type/config mismatch");
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("400") || error_msg.contains("does not match"),
-        "Error should indicate bad request: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::BAD_REQUEST);
 }

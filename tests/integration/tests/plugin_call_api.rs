@@ -2,7 +2,7 @@
 //!
 //! Covers POST/GET plugin call routes.
 
-use crate::integration::common::client::RelayerClient;
+use crate::integration::common::{client::RelayerClient, missing_prerequisite};
 use reqwest::StatusCode;
 use serde_json::Value;
 use serial_test::serial;
@@ -40,12 +40,7 @@ async fn test_plugin_call_post_not_found() {
         .await
         .expect("Failed to call plugin POST route");
 
-    assert!(
-        status == 404 || body.to_lowercase().contains("not found"),
-        "Expected plugin POST call to report not found, got status={} body={}",
-        status,
-        body
-    );
+    assert_eq!(status, 404, "{body}");
 }
 
 #[tokio::test]
@@ -60,12 +55,7 @@ async fn test_plugin_call_get_not_found() {
         .await
         .expect("Failed to call plugin GET route");
 
-    assert!(
-        status == 404 || body.to_lowercase().contains("not found"),
-        "Expected plugin GET call to report not found, got status={} body={}",
-        status,
-        body
-    );
+    assert_eq!(status, 404, "{body}");
 }
 
 #[tokio::test]
@@ -75,6 +65,7 @@ async fn test_plugin_call_post_body_as_params() {
         return;
     };
     if !has_e2e_plugin(&client).await {
+        missing_prerequisite("plugin e2e-echo is not configured");
         return;
     }
 
@@ -138,6 +129,7 @@ async fn test_plugin_call_post_params_wrapper() {
         return;
     };
     if !has_e2e_plugin(&client).await {
+        missing_prerequisite("plugin e2e-echo is not configured");
         return;
     }
 
@@ -170,6 +162,7 @@ async fn test_plugin_call_get_with_query_and_route() {
         return;
     };
     if !has_e2e_plugin(&client).await {
+        missing_prerequisite("plugin e2e-echo is not configured");
         return;
     }
 
@@ -210,6 +203,7 @@ async fn test_plugin_call_post_forced_error() {
         return;
     };
     if !has_e2e_plugin(&client).await {
+        missing_prerequisite("plugin e2e-echo is not configured");
         return;
     }
 
@@ -244,6 +238,7 @@ async fn test_plugin_call_metadata_logs_and_traces_enabled() {
         return;
     };
     if !has_e2e_plugin(&client).await {
+        missing_prerequisite("plugin e2e-echo is not configured");
         return;
     }
 
@@ -316,6 +311,7 @@ async fn test_plugin_call_metadata_omitted_when_disabled() {
         return;
     };
     if !has_e2e_plugin(&client).await {
+        missing_prerequisite("plugin e2e-echo is not configured");
         return;
     }
 
@@ -374,6 +370,7 @@ async fn test_plugin_call_post_invalid_json_payload() {
         return;
     };
     if !has_e2e_plugin(&client).await {
+        missing_prerequisite("plugin e2e-echo is not configured");
         return;
     }
     let api_key = env::var("API_KEY").expect("API_KEY should be set for integration tests");
@@ -415,6 +412,7 @@ async fn test_plugin_call_post_invalid_request_shape() {
         return;
     };
     if !has_e2e_plugin(&client).await {
+        missing_prerequisite("plugin e2e-echo is not configured");
         return;
     };
 

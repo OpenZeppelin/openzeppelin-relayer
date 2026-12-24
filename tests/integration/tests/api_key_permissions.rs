@@ -39,10 +39,11 @@ async fn request_with_key(
     (status, body)
 }
 
-/// Tests that a newly created API key can authenticate successfully.
+/// Tests that a new API key is listed and keeps its permissions. Its value is never
+/// returned, so nothing can authenticate with it yet.
 #[tokio::test]
 #[serial]
-async fn test_created_api_key_can_authenticate() {
+async fn test_created_api_key_is_listed_with_permissions() {
     let Some(client) = RelayerClient::from_env_or_skip().await else {
         return;
     };
@@ -84,9 +85,6 @@ async fn test_created_api_key_can_authenticate() {
         permissions.contains(&"relayer:all:execute".to_string()),
         "Key should have the assigned permission"
     );
-
-    // Cleanup
-    let _ = client.delete_api_key_raw(key_id).await;
 }
 
 /// Tests that an invalid API key is rejected with 401.
@@ -128,58 +126,7 @@ async fn test_empty_api_key_rejected() {
 
     let (status, _body) = request_with_key(&base_url, "", "GET", "/api/v1/relayers", None).await;
 
-    assert!(
-        status == 401 || status == 400,
-        "Empty API key should return 401 or 400, got {}",
-        status
-    );
-}
-
-/// Tests that a deleted API key can no longer be used for permission lookups.
-#[tokio::test]
-#[serial]
-async fn test_deleted_api_key_permissions_not_found() {
-    let Some(client) = RelayerClient::from_env_or_skip().await else {
-        return;
-    };
-
-    // Create and immediately delete a key
-    let api_key_response = client
-        .create_api_key(serde_json::json!({
-            "name": "e2e-delete-perm-test",
-            "permissions": ["relayer:all:execute"]
-        }))
-        .await
-        .expect("Failed to create API key");
-
-    let key_id = api_key_response
-        .get("id")
-        .and_then(|v| v.as_str())
-        .expect("API key should have an id")
-        .to_string();
-
-    let (delete_status, _) = client
-        .delete_api_key_raw(&key_id)
-        .await
-        .expect("Delete request should succeed");
-
-    // Delete endpoint should return success (200 or 204)
-    assert!(
-        delete_status == 200 || delete_status == 204,
-        "Delete should succeed, got status {}",
-        delete_status
-    );
-
-    // After delete, getting permissions should either fail or return empty
-    let perms_result = client.get_api_key_permissions(&key_id).await;
-    match perms_result {
-        Err(_) => {} // Expected — key not found
-        Ok(perms) => {
-            // Some implementations keep the key but mark it inactive
-            // Either way, the delete endpoint accepted the request
-            let _ = perms;
-        }
-    }
+    assert_eq!(status, 401, "Empty API key should be rejected");
 }
 
 /// Tests creating API keys with different permission sets.
@@ -224,8 +171,5 @@ async fn test_api_key_permission_variations() {
                 returned_perms
             );
         }
-
-        // Cleanup
-        let _ = client.delete_api_key_raw(&key_id).await;
     }
 }

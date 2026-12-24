@@ -56,85 +56,39 @@ fn assert_pagination_success_shape(body: &str) {
     );
 }
 
+const ENDPOINTS: [&str; 6] = [
+    "/api/v1/networks",
+    "/api/v1/signers",
+    "/api/v1/plugins",
+    "/api/v1/api-keys",
+    "/api/v1/relayers",
+    "/api/v1/notifications",
+];
+
 #[tokio::test]
 #[serial]
-async fn test_pagination_boundary_page_zero() {
+async fn test_pagination_rejects_zero() {
     let Some(_client) = RelayerClient::from_env_or_skip().await else {
         return;
     };
-    let endpoints = [
-        "/api/v1/networks",
-        "/api/v1/signers",
-        "/api/v1/plugins",
-        "/api/v1/api-keys",
-    ];
-
-    for endpoint in endpoints {
-        let (status, body) = get_paginated(endpoint, 0, 2).await;
-        assert!(
-            status == StatusCode::OK || status == StatusCode::BAD_REQUEST,
-            "{} page=0 should return 200 or 400, got {} body={}",
-            endpoint,
-            status,
-            body
-        );
-        if status == StatusCode::OK {
-            assert_pagination_success_shape(&body);
+    for endpoint in ENDPOINTS {
+        for (page, per_page) in [(0, 2), (1, 0)] {
+            let (status, body) = get_paginated(endpoint, page, per_page).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{endpoint}: {body}");
         }
     }
 }
 
 #[tokio::test]
 #[serial]
-async fn test_pagination_boundary_huge_per_page() {
+async fn test_pagination_caps_large_values() {
     let Some(_client) = RelayerClient::from_env_or_skip().await else {
         return;
     };
-    let endpoints = [
-        "/api/v1/networks",
-        "/api/v1/signers",
-        "/api/v1/plugins",
-        "/api/v1/api-keys",
-    ];
-
-    for endpoint in endpoints {
-        let (status, body) = get_paginated(endpoint, 1, 10_000).await;
-        assert!(
-            status == StatusCode::OK || status == StatusCode::BAD_REQUEST,
-            "{} per_page=10000 should return 200 or 400, got {} body={}",
-            endpoint,
-            status,
-            body
-        );
-        if status == StatusCode::OK {
-            assert_pagination_success_shape(&body);
-        }
-    }
-}
-
-#[tokio::test]
-#[serial]
-async fn test_pagination_boundary_out_of_range_page() {
-    let Some(_client) = RelayerClient::from_env_or_skip().await else {
-        return;
-    };
-    let endpoints = [
-        "/api/v1/networks",
-        "/api/v1/signers",
-        "/api/v1/plugins",
-        "/api/v1/api-keys",
-    ];
-
-    for endpoint in endpoints {
-        let (status, body) = get_paginated(endpoint, 999_999, 2).await;
-        assert!(
-            status == StatusCode::OK || status == StatusCode::BAD_REQUEST,
-            "{} huge page should return 200 or 400, got {} body={}",
-            endpoint,
-            status,
-            body
-        );
-        if status == StatusCode::OK {
+    for endpoint in ENDPOINTS {
+        for (page, per_page) in [(1, 10_000), (999_999, 2)] {
+            let (status, body) = get_paginated(endpoint, page, per_page).await;
+            assert_eq!(status, StatusCode::OK, "{endpoint}: {body}");
             assert_pagination_success_shape(&body);
         }
     }

@@ -2,7 +2,8 @@
 //!
 //! Focuses on endpoint behavior for invalid relayer IDs to cover route/controller wiring.
 
-use crate::integration::common::client::RelayerClient;
+use crate::integration::common::client::{expect_status, RelayerClient};
+use reqwest::StatusCode;
 use serial_test::serial;
 
 fn missing_relayer_id() -> String {
@@ -10,13 +11,9 @@ fn missing_relayer_id() -> String {
 }
 
 fn assert_not_found_error(error: eyre::Report) {
-    let msg = error.to_string().to_lowercase();
-    // Require a relayer-specific error, not just a generic 404.
-    assert!(
-        msg.contains("relayer") && (msg.contains("404") || msg.contains("not found")),
-        "Expected relayer-specific not found error, got: {}",
-        msg
-    );
+    let body = expect_status(Err::<(), _>(error), StatusCode::NOT_FOUND).to_lowercase();
+    // A missing route is also a 404, so the body must name the relayer.
+    assert!(body.contains("relayer"), "{body}");
 }
 
 #[tokio::test]

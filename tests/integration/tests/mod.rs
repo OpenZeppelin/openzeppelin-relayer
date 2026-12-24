@@ -15,4 +15,5 @@ mod plugin_call_api;
 mod ready_api;
 mod relayer_api;
 mod relayer_transactions_api;
+mod scenarios;
 mod signer_api;

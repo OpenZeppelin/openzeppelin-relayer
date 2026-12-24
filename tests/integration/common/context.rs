@@ -20,7 +20,7 @@ use openzeppelin_relayer::models::relayer::RelayerResponse;
 use std::future::Future;
 use tracing::{error, info, info_span, warn};
 
-use super::strict_e2e_enabled;
+use super::{missing_prerequisite, strict_e2e_enabled};
 
 fn is_connectivity_error(error: &str) -> bool {
     error.contains("Failed to send request")
@@ -126,7 +126,7 @@ pub async fn run_multi_network_test<F, Fut>(
     }
 
     if eligible.is_empty() {
-        info!("No eligible networks for {}, skipping test", test_name);
+        missing_prerequisite(&format!("{test_name}: no enabled network qualifies"));
         return;
     }
 
@@ -140,7 +140,7 @@ pub async fn run_multi_network_test<F, Fut>(
     info!("========================================");
 
     let mut failures = Vec::new();
-    let mut total_tests = 0;
+    let mut total_tests = 0usize;
     let mut skipped = 0;
 
     for network in &eligible {
@@ -238,12 +238,17 @@ pub async fn run_multi_network_test<F, Fut>(
     info!("{} Test Results", test_name);
     info!("========================================");
     info!(
-        passed = total_tests - failures.len(),
+        passed = total_tests.saturating_sub(failures.len()),
         failed = failures.len(),
         skipped = skipped,
         total = total_tests + skipped,
         "Summary"
     );
+
+    if total_tests == 0 && failures.is_empty() {
+        missing_prerequisite(&format!("{test_name}: no relayer ran on any network"));
+        return;
+    }
 
     if !failures.is_empty() {
         error!("Failed tests:");

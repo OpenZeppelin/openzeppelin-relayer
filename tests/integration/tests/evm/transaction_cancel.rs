@@ -1,17 +1,18 @@
 //! EVM transaction cancel/replace integration tests
 //!
-//! On Anvil with auto-mining, transactions confirm instantly, so these tests
-//! focus on the API behavior for already-confirmed transactions and the
-//! delete-pending-transactions cleanup endpoint.
+//! These run on every configured network, so they only cover what is
+//! deterministic everywhere: confirmed transactions and the cleanup endpoint.
+//! Cancelling and replacing in-flight transactions is in `scenarios/in_flight.rs`.
 
 use crate::integration::common::{
-    client::RelayerClient,
+    client::{expect_status, RelayerClient},
     confirmation::{wait_for_receipt, ReceiptConfig},
     context::{is_evm_network, run_multi_network_test},
     evm_helpers::{setup_test_relayer, verify_network_ready},
     registry::TestRegistry,
 };
 use openzeppelin_relayer::models::relayer::RelayerResponse;
+use reqwest::StatusCode;
 use serial_test::serial;
 use tracing::{info, info_span};
 
@@ -52,20 +53,7 @@ async fn run_cancel_confirmed_tx_test(
     // Try to cancel — should fail since tx is confirmed
     let cancel_result = client.cancel_transaction(&relayer.id, &tx.id).await;
 
-    assert!(
-        cancel_result.is_err(),
-        "Cancelling a confirmed transaction should fail"
-    );
-    let err_msg = cancel_result.unwrap_err().to_string().to_lowercase();
-    assert!(
-        err_msg.contains("400")
-            || err_msg.contains("409")
-            || err_msg.contains("not")
-            || err_msg.contains("cannot")
-            || err_msg.contains("already"),
-        "Error should indicate tx can't be cancelled, got: {}",
-        err_msg
-    );
+    expect_status(cancel_result, StatusCode::BAD_REQUEST);
 
     info!("Cancel confirmed tx correctly rejected");
     Ok(())
@@ -108,20 +96,7 @@ async fn run_replace_confirmed_tx_test(
         .replace_transaction(&relayer.id, &tx.id, serde_json::json!({ "speed": "fast" }))
         .await;
 
-    assert!(
-        replace_result.is_err(),
-        "Replacing a confirmed transaction should fail"
-    );
-    let err_msg = replace_result.unwrap_err().to_string().to_lowercase();
-    assert!(
-        err_msg.contains("400")
-            || err_msg.contains("409")
-            || err_msg.contains("not")
-            || err_msg.contains("cannot")
-            || err_msg.contains("already"),
-        "Error should indicate tx can't be replaced, got: {}",
-        err_msg
-    );
+    expect_status(replace_result, StatusCode::BAD_REQUEST);
 
     info!("Replace confirmed tx correctly rejected");
     Ok(())

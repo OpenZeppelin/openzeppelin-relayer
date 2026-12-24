@@ -115,23 +115,8 @@ async fn run_transaction_list_test(
     wait_for_receipt(&client, &relayer.id, &tx_response.id, &receipt_config).await?;
 
     // List transactions — our tx should appear
-    let list_result = client.list_relayer_transactions(&relayer.id, 1, 50).await?;
-
-    // Response may be {data: [...]} or direct array
-    let items = list_result
-        .get("data")
-        .and_then(|d| d.as_array())
-        .or_else(|| list_result.as_array())
-        .expect(&format!(
-            "Transaction list should have data array, got: {}",
-            serde_json::to_string_pretty(&list_result).unwrap_or_default()
-        ));
-
-    let found = items.iter().any(|item| {
-        item.get("id")
-            .and_then(|id| id.as_str())
-            .map_or(false, |id| id == tx_response.id)
-    });
+    let items = client.list_relayer_transactions(&relayer.id, 1, 50).await?;
+    let found = items.iter().any(|item| item.id == tx_response.id);
 
     assert!(
         found,

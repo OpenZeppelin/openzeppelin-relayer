@@ -7,7 +7,11 @@
 //! configuration files at startup. These tests operate on whatever plugins are
 //! configured in the running relayer instance.
 
-use crate::integration::common::client::RelayerClient;
+use crate::integration::common::{
+    client::{expect_status, RelayerClient},
+    missing_prerequisite,
+};
+use reqwest::StatusCode;
 use serde_json::Value;
 use serial_test::serial;
 use tokio::time::{sleep, Duration};
@@ -99,7 +103,7 @@ async fn test_get_plugin() {
         .expect("Failed to list plugins");
 
     if plugins.is_empty() {
-        // No plugins configured — skip test
+        missing_prerequisite("no plugins are configured");
         return;
     }
 
@@ -123,16 +127,7 @@ async fn test_get_plugin_not_found() {
 
     let result = client.get_plugin("nonexistent-plugin-id").await;
 
-    assert!(
-        result.is_err(),
-        "Should return an error for non-existent plugin"
-    );
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("404") || error_msg.contains("not found"),
-        "Error should indicate not found: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::NOT_FOUND);
 }
 
 // =============================================================================
@@ -153,6 +148,7 @@ async fn test_update_plugin_timeout() {
         .expect("Failed to list plugins");
 
     if plugins.is_empty() {
+        missing_prerequisite("no plugins are configured");
         return;
     }
 
@@ -198,6 +194,7 @@ async fn test_update_plugin_flags() {
         .expect("Failed to list plugins");
 
     if plugins.is_empty() {
+        missing_prerequisite("no plugins are configured");
         return;
     }
 
@@ -236,6 +233,7 @@ async fn test_update_plugin_config() {
 
     // Use the deterministic e2e plugin so we know it accepts arbitrary config.
     if client.get_plugin(E2E_PLUGIN_ID).await.is_err() {
+        missing_prerequisite("plugin e2e-echo is not configured");
         return;
     }
 
@@ -287,6 +285,7 @@ async fn test_update_plugin_clear_config() {
         .expect("Failed to list plugins");
 
     if plugins.is_empty() {
+        missing_prerequisite("no plugins are configured");
         return;
     }
 
@@ -322,7 +321,7 @@ async fn test_update_plugin_clear_config() {
     }
 
     let Some((plugin_id, original_config)) = selected else {
-        // No mutable plugin in this environment, skip instead of failing.
+        missing_prerequisite("no plugin accepts a config update");
         return;
     };
 
@@ -380,16 +379,7 @@ async fn test_update_plugin_not_found() {
         )
         .await;
 
-    assert!(
-        result.is_err(),
-        "Should return an error for non-existent plugin"
-    );
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("404") || error_msg.contains("not found"),
-        "Error should indicate not found: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::NOT_FOUND);
 }
 
 /// Tests that updating a plugin with timeout=0 returns 400
@@ -406,6 +396,7 @@ async fn test_update_plugin_invalid_timeout() {
         .expect("Failed to list plugins");
 
     if plugins.is_empty() {
+        missing_prerequisite("no plugins are configured");
         return;
     }
 
@@ -414,13 +405,7 @@ async fn test_update_plugin_invalid_timeout() {
         .update_plugin(plugin_id, serde_json::json!({ "timeout": 0 }))
         .await;
 
-    assert!(result.is_err(), "Should fail for timeout=0");
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("400") || error_msg.contains("Timeout"),
-        "Error should indicate bad request: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::BAD_REQUEST);
 }
 
 /// Tests that updating a plugin with unknown fields returns 400
@@ -437,6 +422,7 @@ async fn test_update_plugin_unknown_field() {
         .expect("Failed to list plugins");
 
     if plugins.is_empty() {
+        missing_prerequisite("no plugins are configured");
         return;
     }
 
@@ -445,13 +431,7 @@ async fn test_update_plugin_unknown_field() {
         .update_plugin(plugin_id, serde_json::json!({ "unknown_field": "value" }))
         .await;
 
-    assert!(result.is_err(), "Should fail for unknown field");
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("400") || error_msg.contains("unknown"),
-        "Error should indicate bad request: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::BAD_REQUEST);
 }
 
 /// Tests plugin state transition by updating flags/config and verifying both GET and /call behavior.
@@ -462,6 +442,7 @@ async fn test_update_plugin_state_transition_reflected_in_get_and_call() {
         return;
     };
     if client.get_plugin(E2E_PLUGIN_ID).await.is_err() {
+        missing_prerequisite("plugin e2e-echo is not configured");
         return;
     }
 
@@ -558,6 +539,7 @@ async fn test_update_plugin_idempotent_repeated_payload() {
         return;
     };
     if client.get_plugin(E2E_PLUGIN_ID).await.is_err() {
+        missing_prerequisite("plugin e2e-echo is not configured");
         return;
     }
 
