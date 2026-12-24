@@ -68,6 +68,40 @@ async fn transaction_accepted_during_an_outage_lands_after_it() {
 
 #[tokio::test]
 #[serial]
+async fn transaction_that_expired_during_an_outage_is_never_sent() {
+    let Some(s) = Scenario::local().await else {
+        return;
+    };
+    let node = FaultProxy::start(s.anvil.url());
+    let relayer = s
+        .relayer_with(RelayerOptions {
+            rpc_urls: Some(vec![node.url()]),
+            ..Default::default()
+        })
+        .await;
+    let recipient = fresh_address();
+
+    node.set_fault(Fault::Unavailable);
+    let mut request = transfer(&recipient, 17);
+    let valid_until = chrono::Utc::now() + chrono::Duration::seconds(4);
+    request["valid_until"] = valid_until.to_rfc3339().into();
+    let sent = relayer.send(request).await;
+    tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+    node.set_fault(Fault::None);
+
+    // An empty transaction to the relayer itself uses up the nonce, so `confirmed`
+    // here means "settled". `to` and the balance show that nobody was paid.
+    let tx = relayer.wait_for(&sent.id, "confirmed", RECOVER).await;
+    assert_eq!(
+        tx.to.unwrap().to_lowercase(),
+        relayer.address.to_lowercase()
+    );
+    s.assert_received(&recipient, 0).await;
+    relayer.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
 async fn lost_broadcast_reply_does_not_send_twice() {
     let Some(s) = Scenario::local().await else {
         return;

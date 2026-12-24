@@ -216,6 +216,8 @@ jq -n --arg network "$network" --arg counter "$counter" '{networks: {($network):
   echo "LOG_LEVEL=info"
   if $coverage; then echo "LLVM_PROFILE_FILE='$work/profraw/relayer-%p.profraw'"; fi
 } >"$work/stack.env"
+# The relayer runs plugins with ts-node from PATH; a global install is not required.
+export PATH="$root/plugins/node_modules/.bin:$PATH"
 load_stack_env
 unset IN_DOCKER
 start_relayer true

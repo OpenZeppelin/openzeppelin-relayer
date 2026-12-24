@@ -21,8 +21,8 @@ This guide covers how to run, create, and maintain integration tests for the Ope
 ### Local stack (default)
 
 ```bash
-scripts/run-e2e.sh                       # everything, in-memory storage, about 3 minutes
-scripts/run-e2e.sh --storage redis       # everything, Redis storage, about 6 minutes
+scripts/run-e2e.sh                       # everything, in-memory storage, about 5 minutes
+scripts/run-e2e.sh --storage redis       # everything, Redis storage, about 9 minutes
 scripts/run-e2e.sh scenarios::outages    # only tests whose name contains this
 scripts/run-e2e.sh --coverage            # also report which relayer code ran
 ```

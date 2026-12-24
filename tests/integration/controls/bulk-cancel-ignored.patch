@@ -1,0 +1,17 @@
+Breaks: deleting pending transactions leaves them in flight
+Caught by: scenarios::in_flight::deleting_pending_transactions_cancels_all_of_them
+Storage: in_memory
+
+diff --git a/src/jobs/handlers/transaction_submission_handler.rs b/src/jobs/handlers/transaction_submission_handler.rs
+index 1084b68..7aecf5a 100644
+--- a/src/jobs/handlers/transaction_submission_handler.rs
++++ b/src/jobs/handlers/transaction_submission_handler.rs
+@@ -135,7 +135,7 @@ async fn handle_request(
+             if is_final_state(&transaction.status) || transaction.is_canceled == Some(true) {
+                 info!(tx_id = %tx_id, status = ?transaction.status, "nothing left to cancel");
+             } else {
+-                relayer_transaction.cancel_transaction(transaction).await?;
++                relayer_transaction.submit_transaction(transaction).await?;
+             }
+         }
+         TransactionCommand::Resubmit => {

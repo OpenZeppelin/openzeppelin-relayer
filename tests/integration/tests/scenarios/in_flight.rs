@@ -8,7 +8,10 @@ use alloy::primitives::U256;
 use reqwest::StatusCode;
 use serde_json::json;
 use serial_test::serial;
-use std::process::Command;
+use std::{process::Command, time::Duration};
+
+/// Two minutes until the price goes up, plus the interval between status checks.
+const RESUBMIT: Duration = Duration::from_secs(200);
 
 /// Sends a transfer and waits until the node holds it in its mempool.
 async fn broadcast(
@@ -106,6 +109,102 @@ async fn replacement_lands_instead_of_the_original() {
     s.assert_received(&new_recipient, 2_000).await;
     assert_eq!(s.anvil.mined_nonce(&relayer.address).await.unwrap(), 1);
     relayer.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn deleting_pending_transactions_cancels_all_of_them() {
+    const COUNT: u64 = 3;
+    let Some(s) = Scenario::local().await else {
+        return;
+    };
+    let relayer = s.relayer().await;
+    let recipient = fresh_address();
+
+    let originals = s
+        .anvil
+        .with_mining_paused(async {
+            let mut originals = Vec::new();
+            for wei in 1..=COUNT {
+                originals.push(broadcast(&s, &relayer, &recipient, wei).await);
+            }
+            s.client
+                .delete_pending_transactions(&relayer.id)
+                .await
+                .expect("delete pending");
+            for original in &originals {
+                wait_for_new_hash(&s, &relayer, original).await;
+            }
+            originals
+        })
+        .await
+        .unwrap();
+
+    for original in &originals {
+        relayer.wait_for(&original.id, "canceled", SETTLE).await;
+    }
+    s.assert_received(&recipient, 0).await;
+    assert_eq!(s.anvil.mined_nonce(&relayer.address).await.unwrap(), COUNT);
+    relayer.cleanup().await;
+}
+
+/// Slow on purpose: the relayer waits two minutes before it raises the price of a
+/// `fastest` transaction.
+#[tokio::test]
+#[serial]
+async fn stuck_transaction_is_resubmitted_at_a_higher_price_and_lands_once() {
+    let Some(s) = Scenario::local().await else {
+        return;
+    };
+    let relayer = s.relayer().await;
+    let recipient = fresh_address();
+
+    let (id, bumped) = s
+        .anvil
+        .with_mining_paused(async {
+            let mut request = transfer(&recipient, 1_000);
+            request["speed"] = json!("fastest");
+            let sent = relayer.send(request).await;
+            let original = relayer.wait_for(&sent.id, "submitted", SETTLE).await;
+            let old_fee = eventually("the node to receive the transaction", SETTLE, || {
+                max_fee(&s, original.hash.as_ref().unwrap())
+            })
+            .await;
+
+            let bumped = eventually("a resubmission", RESUBMIT, || async {
+                relayer
+                    .get(&sent.id)
+                    .await
+                    .hash
+                    .filter(|hash| Some(hash) != original.hash.as_ref())
+            })
+            .await;
+            let new_fee = eventually("the node to receive the resubmission", SETTLE, || {
+                max_fee(&s, &bumped)
+            })
+            .await;
+            assert!(new_fee > old_fee, "{new_fee} is not above {old_fee}");
+            (sent.id, bumped)
+        })
+        .await
+        .unwrap();
+
+    let tx = relayer.wait_for(&id, "confirmed", SETTLE).await;
+    assert_eq!(tx.hash, Some(bumped));
+    s.assert_received(&recipient, 1_000).await;
+    assert_eq!(s.anvil.mined_nonce(&relayer.address).await.unwrap(), 1);
+    relayer.cleanup().await;
+}
+
+/// Highest price per gas the transaction offers, once the node has it.
+async fn max_fee(s: &Scenario, hash: &str) -> Option<U256> {
+    let tx = s
+        .anvil
+        .rpc("eth_getTransactionByHash", json!([hash]))
+        .await
+        .unwrap();
+    let fee = tx.get("maxFeePerGas").or_else(|| tx.get("gasPrice"))?;
+    serde_json::from_value(fee.clone()).ok()
 }
 
 #[tokio::test]

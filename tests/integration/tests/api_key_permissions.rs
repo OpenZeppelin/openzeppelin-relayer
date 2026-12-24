@@ -166,9 +166,7 @@ async fn test_api_key_permission_variations() {
         for perm in permissions.clone() {
             assert!(
                 returned_perms.contains(&perm.to_string()),
-                "Key should have permission '{}', got: {:?}",
-                perm,
-                returned_perms
+                "Key should have permission '{perm}'"
             );
         }
     }

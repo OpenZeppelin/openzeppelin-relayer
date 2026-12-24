@@ -70,7 +70,7 @@ async fn confirmed_transaction_matches_the_chain() {
     // The same record is served by nonce and in the list.
     let by_nonce = s
         .client
-        .get_transaction_by_nonce(&relayer.id, 0)
+        .get_transaction_by_nonce(&relayer.id, tx.nonce.expect("nonce"))
         .await
         .unwrap();
     assert_eq!(by_nonce.id, tx.id);
