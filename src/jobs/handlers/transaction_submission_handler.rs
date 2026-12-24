@@ -7,7 +7,8 @@
 //! - Enqueues status monitoring jobs
 use actix_web::web::ThinData;
 use chrono::Utc;
-use eyre::Result;
+use eyre::{eyre, Result};
+use std::future::Future;
 use tracing::{debug, info, instrument};
 
 use crate::{
@@ -15,13 +16,21 @@ use crate::{
         WORKER_TRANSACTION_CANCEL_RETRIES, WORKER_TRANSACTION_RESEND_RETRIES,
         WORKER_TRANSACTION_RESUBMIT_RETRIES, WORKER_TRANSACTION_SUBMIT_RETRIES,
     },
-    domain::{get_relayer_transaction, get_transaction_by_id_on_primary, Transaction},
+    domain::{
+        get_relayer_transaction, get_transaction_by_id_on_primary, transaction::is_final_state,
+        Transaction,
+    },
     jobs::{handle_result, Job, TransactionCommand, TransactionSend},
     metrics::{observe_processing_time, STAGE_SUBMISSION_QUEUE_DWELL, STAGE_SUBMIT_DURATION},
-    models::DefaultAppState,
+    models::{
+        ApiError, DefaultAppState, TransactionError, TransactionRepoModel, TransactionStatus,
+    },
     observability::request_id::set_request_id,
     queues::{HandlerError, WorkerContext},
 };
+
+/// Attempts to store a cancellation when other writers keep winning.
+const MAX_CANCEL_ATTEMPTS: usize = 3;
 
 #[instrument(
     level = "info",
@@ -73,6 +82,42 @@ fn get_max_retries(command: &TransactionCommand) -> usize {
         TransactionCommand::Cancel { .. } => WORKER_TRANSACTION_CANCEL_RETRIES,
         TransactionCommand::Resend => WORKER_TRANSACTION_RESEND_RETRIES,
     }
+}
+
+/// Cancels `tx`, starting over from the stored record when another writer (such as
+/// the status check) updated it first. Nothing else repeats a lost cancellation:
+/// until it is stored, the record looks like any other pending transaction.
+async fn cancel_with_retry<L, LF, C, CF>(
+    mut tx: TransactionRepoModel,
+    mut reload: L,
+    mut cancel: C,
+) -> Result<()>
+where
+    L: FnMut() -> LF,
+    LF: Future<Output = Result<TransactionRepoModel, ApiError>>,
+    C: FnMut(TransactionRepoModel) -> CF,
+    CF: Future<Output = Result<TransactionRepoModel, TransactionError>>,
+{
+    for _ in 0..MAX_CANCEL_ATTEMPTS {
+        // It can settle while the job is queued, and a transaction that is already
+        // canceled must not get a second NOOP.
+        if is_final_state(&tx.status)
+            || tx.status == TransactionStatus::Mined
+            || tx.is_canceled == Some(true)
+        {
+            info!(tx_id = %tx.id, status = ?tx.status, "nothing left to cancel");
+            return Ok(());
+        }
+        match cancel(tx).await {
+            Err(e) if e.is_concurrent_update_conflict() => tx = reload().await?,
+            result => return result.map(|_| ()).map_err(Into::into),
+        }
+    }
+    // Not reported as a conflict, because `handle_result` counts those as done.
+    Err(eyre!(
+        "transaction {} was not canceled: every attempt lost a concurrent update",
+        tx.id
+    ))
 }
 
 async fn handle_request(
@@ -127,7 +172,12 @@ async fn handle_request(
                 status_reason = %reason,
                 "cancelling transaction"
             );
-            relayer_transaction.submit_transaction(transaction).await?;
+            cancel_with_retry(
+                transaction,
+                || get_transaction_by_id_on_primary(tx_id.clone(), state),
+                |tx| relayer_transaction.cancel_transaction(tx),
+            )
+            .await?;
         }
         TransactionCommand::Resubmit => {
             debug!(
@@ -171,6 +221,7 @@ async fn handle_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::mocks::mockutils::create_mock_transaction;
     use std::collections::HashMap;
 
     #[tokio::test]
@@ -264,5 +315,78 @@ mod tests {
                 "Resend command should use WORKER_TRANSACTION_RESEND_RETRIES"
             );
         }
+    }
+
+    fn submitted_tx() -> TransactionRepoModel {
+        TransactionRepoModel {
+            status: TransactionStatus::Submitted,
+            ..create_mock_transaction()
+        }
+    }
+
+    /// Runs `cancel_with_retry` with a cancel that loses `conflicts` times.
+    /// Returns the result and how often cancel was called.
+    async fn cancel_after_conflicts(
+        first: TransactionRepoModel,
+        reloaded: TransactionRepoModel,
+        conflicts: usize,
+    ) -> (Result<()>, usize) {
+        let calls = std::cell::Cell::new(0);
+        let result = cancel_with_retry(
+            first,
+            || std::future::ready(Ok(reloaded.clone())),
+            |tx| {
+                calls.set(calls.get() + 1);
+                std::future::ready(if calls.get() <= conflicts {
+                    Err(TransactionError::ConcurrentUpdateConflict("lost".into()))
+                } else {
+                    Ok(tx)
+                })
+            },
+        )
+        .await;
+        (result, calls.get())
+    }
+
+    #[tokio::test]
+    async fn cancel_starts_over_after_losing_an_update() {
+        let (result, calls) = cancel_after_conflicts(submitted_tx(), submitted_tx(), 1).await;
+        assert!(result.is_ok());
+        assert_eq!(calls, 2);
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_when_nothing_is_left_to_cancel() {
+        let canceled = TransactionRepoModel {
+            is_canceled: Some(true),
+            ..submitted_tx()
+        };
+        let with_status = |status| TransactionRepoModel {
+            status,
+            ..submitted_tx()
+        };
+        for settled in [
+            canceled,
+            with_status(TransactionStatus::Mined),
+            with_status(TransactionStatus::Confirmed),
+        ] {
+            let (result, calls) = cancel_after_conflicts(settled.clone(), settled.clone(), 0).await;
+            assert!(result.is_ok());
+            assert_eq!(calls, 0);
+
+            let (result, calls) = cancel_after_conflicts(submitted_tx(), settled, 1).await;
+            assert!(result.is_ok());
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_that_keeps_losing_is_reported_as_a_failure() {
+        let (result, calls) =
+            cancel_after_conflicts(submitted_tx(), submitted_tx(), usize::MAX).await;
+        assert_eq!(calls, MAX_CANCEL_ATTEMPTS);
+        let ctx = WorkerContext::new(0, "test-task".into());
+        let handled = handle_result(result, &ctx, "test_job", WORKER_TRANSACTION_CANCEL_RETRIES);
+        assert!(matches!(handled, Err(HandlerError::Abort(_))));
     }
 }

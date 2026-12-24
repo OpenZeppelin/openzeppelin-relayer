@@ -244,7 +244,7 @@ impl Repository<TransactionRepoModel, String> for InMemoryTransactionRepository 
         query: PaginationQuery,
     ) -> Result<PaginatedResult<TransactionRepoModel>, RepositoryError> {
         let total = self.count().await?;
-        let start = ((query.page - 1) * query.per_page) as usize;
+        let start = query.offset();
         let store = Self::acquire_lock(&self.store).await?;
         let items: Vec<TransactionRepoModel> = store
             .values()
@@ -303,7 +303,7 @@ impl TransactionRepository for InMemoryTransactionRepository {
             });
         }
 
-        let start = ((query.page - 1) * query.per_page) as usize;
+        let start = query.offset();
 
         // Sort and paginate (newest first)
         let items = filtered

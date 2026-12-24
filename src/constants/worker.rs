@@ -6,7 +6,7 @@ pub const WORKER_TRANSACTION_REQUEST_RETRIES: usize = 5;
 // Transaction submission retry counts per command type
 pub const WORKER_TRANSACTION_SUBMIT_RETRIES: usize = 0; // No retries — status checker handles recovery
 pub const WORKER_TRANSACTION_RESUBMIT_RETRIES: usize = 0; // No retries — status checker handles recovery
-pub const WORKER_TRANSACTION_CANCEL_RETRIES: usize = 0; // No retries — Cancel/replacement (status checker will retry)
+pub const WORKER_TRANSACTION_CANCEL_RETRIES: usize = 0; // No retries — the handler repeats lost updates; once stored, the status checker takes over
 pub const WORKER_TRANSACTION_RESEND_RETRIES: usize = 0; // No retries — Resend same transaction (status checker will retry)
 
 // Number of retries for the transaction status checker job

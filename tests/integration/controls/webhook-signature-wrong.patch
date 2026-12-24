@@ -1,0 +1,17 @@
+Breaks: webhooks are signed over something other than their body
+Caught by: scenarios::webhooks::confirmation_is_delivered_with_a_valid_signature
+Storage: in_memory
+
+diff --git a/src/services/notification/mod.rs b/src/services/notification/mod.rs
+index 1e02ae1..b767c22 100644
+--- a/src/services/notification/mod.rs
++++ b/src/services/notification/mod.rs
+@@ -67,7 +67,7 @@ impl WebhookNotificationService {
+     ) -> Result<String, WebhookNotificationError> {
+         let mut mac = HmacSha256::new_from_slice(secret_key.to_str().as_bytes())
+             .map_err(|e| WebhookNotificationError::SigningError(e.to_string()))?;
+-        mac.update(payload.as_bytes());
++        mac.update(payload.trim_end_matches('}').as_bytes());
+         let result = mac.finalize();
+         let code_bytes = result.into_bytes();
+         Ok(STANDARD.encode(code_bytes))

@@ -1,0 +1,17 @@
+Breaks: a repeated idempotency key sends again
+Caught by: scenarios::delivery::idempotency_key_sends_once_under_concurrent_retries
+Storage: in_memory
+
+diff --git a/src/api/controllers/idempotency.rs b/src/api/controllers/idempotency.rs
+index f39c5b1..22786e9 100644
+--- a/src/api/controllers/idempotency.rs
++++ b/src/api/controllers/idempotency.rs
+@@ -174,7 +174,7 @@ where
+         .reserve_idempotency_key(relayer_id, key, &record, ttl_seconds)
+         .await?
+     {
+-        return replay(repo, relayer_id, key, &record.fingerprint, window).await;
++        let _ = replay(repo, relayer_id, key, &record.fingerprint, window).await;
+     }
+ 
+     match create(record.tx_id.clone()).await {

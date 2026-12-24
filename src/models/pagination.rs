@@ -5,24 +5,51 @@ use utoipa::ToSchema;
 
 #[derive(Debug, Deserialize, Clone, ToSchema)]
 pub struct PaginationQuery {
-    #[serde(default = "default_page")]
+    #[serde(default = "default_page", deserialize_with = "deserialize_positive")]
     pub page: u32,
-    #[serde(default = "default_per_page")]
+    #[serde(
+        default = "default_per_page",
+        deserialize_with = "deserialize_positive"
+    )]
     pub per_page: u32,
+}
+
+impl PaginationQuery {
+    /// Number of items before the requested page. Widened before multiplying:
+    /// `page * per_page` does not fit in a `u32` for large but valid requests.
+    pub fn offset(&self) -> usize {
+        (self.page.saturating_sub(1) as usize).saturating_mul(self.per_page as usize)
+    }
 }
 
 /// Pagination + optional status filter for listing transactions.
 #[derive(Debug, Deserialize, Clone, ToSchema)]
 pub struct TransactionListQuery {
-    #[serde(default = "default_page")]
+    #[serde(default = "default_page", deserialize_with = "deserialize_positive")]
     pub page: u32,
-    #[serde(default = "default_per_page")]
+    #[serde(
+        default = "default_per_page",
+        deserialize_with = "deserialize_positive"
+    )]
     pub per_page: u32,
     /// Optional status filter. Accepted case-insensitively (e.g. `submitted`,
     /// `Submitted`, and `SUBMITTED` all match), though the canonical form is
     /// lowercase.
     #[serde(default, deserialize_with = "deserialize_optional_status_ci")]
     pub status: Option<TransactionStatus>,
+}
+
+/// Rejects `0` for `page` and `per_page`, so every list endpoint answers a bad
+/// request with 400 instead of passing it on to the storage layer.
+fn deserialize_positive<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = u32::deserialize(deserializer)?;
+    if value == 0 {
+        return Err(serde::de::Error::custom("must be greater than 0"));
+    }
+    Ok(value)
 }
 
 /// Deserializes an optional [`TransactionStatus`] from a query string
@@ -92,6 +119,27 @@ mod tests {
         assert_eq!(q.status, Some(TransactionStatus::Canceled));
         assert_eq!(q.page, 2);
         assert_eq!(q.per_page, 5);
+    }
+
+    #[test]
+    fn zero_page_or_per_page_is_rejected() {
+        for qs in ["page=0", "per_page=0"] {
+            assert!(parse(qs).is_err(), "{qs} for a transaction list");
+            assert!(
+                actix_web::web::Query::<PaginationQuery>::from_query(qs).is_err(),
+                "{qs} for a plain list"
+            );
+        }
+    }
+
+    #[test]
+    fn offset_does_not_overflow() {
+        let offset = |page, per_page| PaginationQuery { page, per_page }.offset();
+        assert_eq!(offset(1, 10), 0);
+        assert_eq!(offset(3, 10), 20);
+        // 65536 * 65536 is 2^32, which wraps to 0 in a u32.
+        assert_eq!(offset(65_537, 65_536), 1 << 32);
+        assert!(offset(u32::MAX, u32::MAX) > u32::MAX as usize);
     }
 
     #[test]

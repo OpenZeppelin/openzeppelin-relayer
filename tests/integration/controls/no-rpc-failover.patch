@@ -1,0 +1,18 @@
+Breaks: a failing RPC node is not taken out of rotation
+Caught by: scenarios::outages::traffic_moves_to_a_healthy_rpc_when_one_fails
+Storage: in_memory
+
+diff --git a/src/services/provider/retry.rs b/src/services/provider/retry.rs
+index 3395fc6..9d49219 100644
+--- a/src/services/provider/retry.rs
++++ b/src/services/provider/retry.rs
+@@ -305,8 +305,7 @@ where
+                             max_failovers = %max_failovers,
+                             "all retry attempts failed, marking as failed and switching to next provider"
+                         );
+-                        selector.mark_current_as_failed();
+-                        failover_count += 1;
++                        failover_count = max_failovers + 1;
+                     }
+                 }
+             }

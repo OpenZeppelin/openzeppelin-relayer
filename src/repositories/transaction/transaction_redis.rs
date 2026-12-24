@@ -1648,8 +1648,10 @@ impl Repository<TransactionRepoModel, String> for RedisTransactionRepository {
         all_transactions.sort_by(|a, b| b.created_at.cmp(&a.created_at));
 
         let total = all_transactions.len() as u64;
-        let start = ((query.page - 1) * query.per_page) as usize;
-        let end = (start + query.per_page as usize).min(all_transactions.len());
+        let start = query.offset();
+        let end = start
+            .saturating_add(query.per_page as usize)
+            .min(all_transactions.len());
 
         if start >= all_transactions.len() {
             debug!(page = %query.page, total = %total, "page is beyond available data");
@@ -1935,8 +1937,8 @@ impl TransactionRepository for RedisTransactionRepository {
         let total = sorted_set_count;
 
         // Calculate pagination range (0-indexed for Redis ZRANGE with REV)
-        let start = ((query.page - 1) * query.per_page) as isize;
-        let end = start + query.per_page as isize - 1;
+        let start = query.offset();
+        let end = start.saturating_add(query.per_page as usize - 1);
 
         if start as u64 >= total {
             debug!(relayer_id = %relayer_id, page = %query.page, total = %total, "page is beyond available data");

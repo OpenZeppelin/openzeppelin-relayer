@@ -1,0 +1,17 @@
+Breaks: the receiver whitelist is not enforced
+Caught by: scenarios::policies::whitelist_
+Storage: in_memory
+
+diff --git a/src/models/transaction/request/evm.rs b/src/models/transaction/request/evm.rs
+index 61e59e3..baa87d4 100644
+--- a/src/models/transaction/request/evm.rs
++++ b/src/models/transaction/request/evm.rs
+@@ -109,7 +109,7 @@ pub fn validate_target_address(
+             allowed_addresses.push(ZERO_ADDRESS.to_string());
+             allowed_addresses.push(relayer.address.to_lowercase());
+ 
+-            if !allowed_addresses.contains(&target_address) {
++            if allowed_addresses.is_empty() {
+                 return Err(ApiError::BadRequest(
+                     "Transaction target address is not whitelisted".to_string(),
+                 ));
