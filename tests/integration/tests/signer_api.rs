@@ -221,26 +221,20 @@ async fn test_list_signers_pagination() {
         .await
         .expect("Failed to list page 2");
 
-    if let Some(meta) = page1.pagination {
-        assert_eq!(meta.current_page, 1);
+    for (number, page) in [(1, &page1), (2, &page2)] {
+        let meta = page.pagination.as_ref().expect("pagination metadata");
+        assert_eq!(meta.current_page, number);
         assert_eq!(meta.per_page, 2);
-        assert!(meta.total_items >= page1.items.len() as u64);
+        assert!(meta.total_items >= ids.len() as u64);
     }
-    if let Some(meta) = page2.pagination {
-        assert_eq!(meta.current_page, 2);
-        assert_eq!(meta.per_page, 2);
-        assert!(meta.total_items >= page2.items.len() as u64);
-    }
-
-    // Pages should not overlap
-    if !page1.items.is_empty() && !page2.items.is_empty() {
-        let page1_ids: std::collections::HashSet<_> = page1.items.iter().map(|s| &s.id).collect();
-        let page2_ids: std::collections::HashSet<_> = page2.items.iter().map(|s| &s.id).collect();
-        assert!(
-            page1_ids.is_disjoint(&page2_ids),
-            "Page 1 and Page 2 should not have overlapping signers"
-        );
-    }
+    assert_eq!(page1.items.len(), 2, "page 1 should be full");
+    assert!(!page2.items.is_empty(), "page 2 should hold the third one");
+    let page1_ids: std::collections::HashSet<_> = page1.items.iter().map(|s| &s.id).collect();
+    let page2_ids: std::collections::HashSet<_> = page2.items.iter().map(|s| &s.id).collect();
+    assert!(
+        page1_ids.is_disjoint(&page2_ids),
+        "Page 1 and Page 2 should not have overlapping signers"
+    );
 
     // Cleanup
     for id in &ids {

@@ -29,7 +29,16 @@ die() {
 
 # --- process control ----------------------------------------------------------
 
-alive() { [[ -s "$work/$1.pid" ]] && kill -0 "$(cat "$work/$1.pid")" 2>/dev/null; }
+# True while the process this script recorded runs. The command is compared as well,
+# because the system may have given the id of an exited process to another program.
+alive() {
+  local program="$1"
+  case "$1" in
+    relayer) program=openzeppelin-relayer ;;
+    redis) program=redis-server ;;
+  esac
+  [[ -s "$work/$1.pid" && "$(ps -p "$(cat "$work/$1.pid")" -o args= 2>/dev/null)" == *"$program"* ]]
+}
 
 stop_process() {
   local name="$1" signal="${2:-TERM}" pid
@@ -95,8 +104,11 @@ case "${1:-}" in
   crash-relayer)
     # Called by the restart scenarios. SIGKILL, because a crash does not run
     # shutdown hooks. Coverage data is only written on a clean exit.
+    # A killed relayer cannot stop its plugin processes, so they are stopped here.
     load_stack_env
+    children="$(pgrep -P "$(cat "$work/relayer.pid")" || true)"
     stop_process relayer "$([[ -n "${LLVM_PROFILE_FILE:-}" ]] && echo TERM || echo KILL)"
+    for child in $children; do kill "$child" 2>/dev/null || true; done
     start_relayer false
     exit 0
     ;;
@@ -143,10 +155,15 @@ else
   cargo build --locked --bin openzeppelin-relayer || die "the relayer did not build"
 fi
 cargo test --locked --features integration-tests --test integration --no-run || die "the tests did not build"
+if [[ ${#test_args[@]} -gt 0 ]]; then
+  cargo test --quiet --locked --features integration-tests --test integration -- --list "${test_args[@]}" 2>/dev/null |
+    grep ': test$' >/dev/null || die "no test name contains: ${test_args[*]}"
+fi
 [[ -d plugins/node_modules ]] || (cd plugins && pnpm install --frozen-lockfile) || die "plugin dependencies did not install"
 
 # --- stack --------------------------------------------------------------------
 
+trap 'die "the stack could not be set up"' ERR
 stop_stack
 rm -rf "${root:?}/target/e2e/${storage:?}"
 mkdir -p "$work/config/keys" "$work/networks"
@@ -222,6 +239,8 @@ load_stack_env
 unset IN_DOCKER
 start_relayer true
 log "relayer ready at $RELAYER_BASE_URL ($storage storage), log: $work/relayer.log"
+
+trap - ERR
 
 # --- tests --------------------------------------------------------------------
 

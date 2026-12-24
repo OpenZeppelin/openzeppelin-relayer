@@ -42,7 +42,7 @@ You help configure and run the integration test environment for the OpenZeppelin
 
 2. **Configure environment file (.env.integration):**
    - Read `.env.integration` and check if values are still placeholder defaults
-   - For local mode, `API_KEY` can be any value (e.g., `local-integration-test-key-00000`)
+   - For local mode, `API_KEY` can be any value of at least 32 characters (e.g., `local-integration-test-key-00000`)
    - For local mode, `KEYSTORE_PASSPHRASE` should be empty or match the Anvil keystore password (`test`)
    - Set `WEBHOOK_SIGNING_KEY` to a UUID if not already set
 
@@ -138,8 +138,9 @@ ports, runs the tests and stops everything.
 ### `stop` or `teardown` — Stop services
 
 1. Run: `./scripts/run-integration-docker.sh down`
-2. Optionally stop local Anvil: `./scripts/anvil-local.sh stop`
-3. Confirm stopped
+2. Stop a standalone stack left up by `--keep`: `./scripts/run-e2e.sh stop`
+3. Optionally stop local Anvil: `./scripts/anvil-local.sh stop`
+4. Confirm stopped
 
 ### `clean` — Full cleanup
 
@@ -148,7 +149,7 @@ ports, runs the tests and stops everything.
 
 ### `chaos` or `chaos setup [evm|stellar]` — Start e2e with WireMock chaos proxy
 
-This command orchestrates both the e2e environment and WireMock fault injection. It delegates WireMock operations to the `/wiremock-test` skill.
+This command orchestrates both the e2e environment and WireMock fault injection. It delegates WireMock operations to the `/wiremock-test` skill. It works with the Docker stack only: `run-e2e.sh` generates its own network config, and its scenarios inject faults themselves (`tests/integration/tests/scenarios/outages.rs`).
 
 1. **Ensure e2e services are running:**
    - Check if the integration Docker stack is up (relayer, redis, anvil)
@@ -156,14 +157,13 @@ This command orchestrates both the e2e environment and WireMock fault injection.
 
 2. **Start WireMock proxy via `/wiremock-test` skill:**
    - Delegate to `/wiremock-test setup <network>` with the appropriate target:
-     - For EVM/Anvil: target is `http://host.docker.internal:8545` (standalone) or `http://anvil:8545` (Docker)
+     - For EVM/Anvil: target is `http://anvil:8545`
      - For Stellar testnet: target is default (`https://soroban-testnet.stellar.org`)
    - Wait for WireMock health check
 
 3. **Rewire the relayer's RPC URL:**
    - Identify which network config to modify based on the network type
-   - For standalone mode: update the network JSON in `config/networks/` to point `rpc_urls` to `http://localhost:9090`
-   - For Docker mode: update to `http://host.docker.internal:9090`
+   - Update the network JSON to point `rpc_urls` to `http://host.docker.internal:9090`
    - **Save the original RPC URL** so it can be restored on teardown
    - Restart the relayer if it's running in Docker: `docker compose -f docker-compose.integration.yml restart integration-relayer`
 
@@ -181,7 +181,7 @@ This command orchestrates both the e2e environment and WireMock fault injection.
      - Stellar: `try-again-later` / `tal`, `insufficient-fee` / `fee`, `not-found`
 
 2. **Run e2e tests:**
-   - Execute the appropriate test run command (same as `run local` or `run standalone`)
+   - Execute the appropriate test run command (same as `run local` or `run testnet`)
    - The armed scenario will fire once during the test run, then revert to proxying
 
 3. **Report results:**
@@ -217,7 +217,7 @@ This command orchestrates both the e2e environment and WireMock fault injection.
 
 | Variable | Mode | Description |
 |----------|------|-------------|
-| `API_KEY` | All | Relayer API auth key (any value for local) |
+| `API_KEY` | All | Relayer API auth key (any value of at least 32 characters for local) |
 | `KEYSTORE_PASSPHRASE` | Testnet | Keystore encryption password |
 | `WEBHOOK_SIGNING_KEY` | All | Webhook signing key (UUID) |
 | `MODE` | Docker | `local` (default) or `testnet` |
@@ -246,6 +246,6 @@ This command orchestrates both the e2e environment and WireMock fault injection.
 - WireMock chaos commands delegate to the `/wiremock-test` skill — do NOT duplicate WireMock logic
 - Always restore original RPC URLs after chaos testing (`chaos stop`)
 - WireMock scenarios are one-shot: they fire once then revert to proxying real traffic
-- For Docker mode, use `http://host.docker.internal:9090` as WireMock URL; for standalone, use `http://localhost:9090`
+- For Docker mode, use `http://host.docker.internal:9090` as WireMock URL. The standalone stack does not use WireMock
 - After rewiring RPC URLs, the relayer must be restarted to pick up the change
 - Check relayer metrics after chaos tests to verify retry/error handling: `/wiremock-test check-metrics`

@@ -30,30 +30,12 @@ async fn get_paginated(path: &str, page: u32, per_page: u32) -> (StatusCode, Str
     (status, body)
 }
 
-fn assert_pagination_success_shape(body: &str) {
+/// Checks that the answer is for the requested page and returns its items.
+fn page_items(body: &str, page: u32, per_page: u32) -> Vec<Value> {
     let parsed: Value = serde_json::from_str(body).expect("Response should be valid JSON");
-    let data = parsed
-        .get("data")
-        .and_then(Value::as_array)
-        .expect("data should be an array in paginated response");
-    let pagination = parsed
-        .get("pagination")
-        .expect("pagination should be present in paginated response");
-    let current_page = pagination
-        .get("current_page")
-        .and_then(Value::as_u64)
-        .expect("pagination.current_page should be numeric");
-    let per_page = pagination
-        .get("per_page")
-        .and_then(Value::as_u64)
-        .expect("pagination.per_page should be numeric");
-
-    assert!(current_page >= 1, "current_page should be >= 1");
-    assert!(per_page >= 1, "per_page should be >= 1");
-    assert!(
-        data.len() as u64 <= per_page,
-        "Returned item count should be <= per_page"
-    );
+    assert_eq!(parsed["pagination"]["current_page"], page, "{body}");
+    assert_eq!(parsed["pagination"]["per_page"], per_page, "{body}");
+    parsed["data"].as_array().expect("data").clone()
 }
 
 const ENDPOINTS: [&str; 6] = [
@@ -95,7 +77,8 @@ async fn test_pagination_accepts_large_values() {
         ] {
             let (status, body) = get_paginated(endpoint, page, per_page).await;
             assert_eq!(status, StatusCode::OK, "{endpoint}: {body}");
-            assert_pagination_success_shape(&body);
+            let items = page_items(&body, page, per_page);
+            assert!(page == 1 || items.is_empty(), "{endpoint}: {body}");
         }
     }
 }

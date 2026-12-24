@@ -188,15 +188,14 @@ async fn test_list_notifications_pagination() {
         .await
         .expect("Failed to list page 2");
 
-    // Pages should not overlap
-    if !page1.is_empty() && !page2.is_empty() {
-        let page1_ids: std::collections::HashSet<_> = page1.iter().map(|n| &n.id).collect();
-        let page2_ids: std::collections::HashSet<_> = page2.iter().map(|n| &n.id).collect();
-        assert!(
-            page1_ids.is_disjoint(&page2_ids),
-            "Page 1 and Page 2 should not have overlapping notifications"
-        );
-    }
+    assert_eq!(page1.len(), 2, "page 1 should be full");
+    assert!(!page2.is_empty(), "page 2 should hold the third one");
+    let page1_ids: std::collections::HashSet<_> = page1.iter().map(|n| &n.id).collect();
+    let page2_ids: std::collections::HashSet<_> = page2.iter().map(|n| &n.id).collect();
+    assert!(
+        page1_ids.is_disjoint(&page2_ids),
+        "Page 1 and Page 2 should not have overlapping notifications"
+    );
 
     // Cleanup
     for id in &ids {

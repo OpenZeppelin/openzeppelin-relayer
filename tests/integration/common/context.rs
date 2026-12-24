@@ -167,6 +167,15 @@ pub async fn run_multi_network_test<F, Fut>(
         };
 
         if relayers.is_empty() {
+            if strict_mode {
+                total_tests += 1;
+                failures.push((
+                    network.clone(),
+                    "N/A".to_string(),
+                    "no active relayer".to_string(),
+                ));
+                continue;
+            }
             warn!(network = %network, "No active relayers found, skipping");
             continue;
         }
