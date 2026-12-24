@@ -2,16 +2,17 @@
 //! It includes handlers for listing, retrieving, updating, and managing relayer transactions.
 //! The routes are integrated with the Actix-web framework and interact with the relayer controller.
 use crate::{
+    api::controllers::idempotency::idempotency_key_from_headers,
     api::controllers::relayer,
     domain::{SignDataRequest, SignTransactionRequest, SignTypedDataRequest},
     models::{
         transaction::request::{
             SponsoredTransactionBuildRequest, SponsoredTransactionQuoteRequest,
         },
-        CreateRelayerRequest, DefaultAppState, PaginationQuery,
+        CreateRelayerRequest, DefaultAppState, PaginationQuery, TransactionListQuery,
     },
 };
-use actix_web::{delete, get, patch, post, put, web, Responder};
+use actix_web::{delete, get, patch, post, put, web, HttpRequest, Responder};
 use serde::Deserialize;
 use utoipa::ToSchema;
 
@@ -83,10 +84,19 @@ async fn get_relayer_balance(
 #[post("/relayers/{relayer_id}/transactions")]
 async fn send_transaction(
     relayer_id: web::Path<String>,
+    http_req: HttpRequest,
     req: web::Json<serde_json::Value>,
     data: web::ThinData<DefaultAppState>,
 ) -> impl Responder {
-    relayer::send_transaction(relayer_id.into_inner(), req.into_inner(), data).await
+    let idempotency_key = idempotency_key_from_headers(http_req.headers())?;
+
+    relayer::send_transaction(
+        relayer_id.into_inner(),
+        req.into_inner(),
+        idempotency_key,
+        data,
+    )
+    .await
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -115,11 +125,11 @@ async fn get_transaction_by_nonce(
     relayer::get_transaction_by_nonce(params.0, params.1, data).await
 }
 
-/// Lists all transactions for a specific relayer with pagination.
+/// Lists all transactions for a specific relayer with pagination and optional status filter.
 #[get("/relayers/{relayer_id}/transactions")]
 async fn list_transactions(
     relayer_id: web::Path<String>,
-    query: web::Query<PaginationQuery>,
+    query: web::Query<TransactionListQuery>,
     data: web::ThinData<DefaultAppState>,
 ) -> impl Responder {
     relayer::list_transactions(relayer_id.into_inner(), query.into_inner(), data).await
@@ -301,6 +311,7 @@ mod tests {
                 },
                 chain_id: Some(1),
                 required_confirmations: Some(12),
+                status_check: None,
                 features: None,
                 symbol: Some("ETH".to_string()),
                 gas_price_cache: None,
@@ -336,6 +347,7 @@ mod tests {
 
         // Create test transaction
         let test_transaction = TransactionRepoModel {
+            version: 0,
             id: "tx-123".to_string(),
             relayer_id: "test-id".to_string(),
             status: TransactionStatus::Pending,

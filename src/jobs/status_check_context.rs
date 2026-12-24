@@ -8,6 +8,8 @@
 //! - **Consecutive failures**: Triggers when RPC is completely down
 //! - **Total failures**: Safety net for flaky RPC that succeeds occasionally but keeps failing
 
+use std::collections::HashMap;
+
 use crate::constants::{EVM_MAX_CONSECUTIVE_STATUS_FAILURES, EVM_MAX_TOTAL_STATUS_FAILURES};
 use crate::models::NetworkType;
 
@@ -47,7 +49,7 @@ pub struct StatusCheckContext {
     /// Never resets - serves as safety net for flaky RPC connections.
     pub total_failures: u32,
 
-    /// Total number of retries (from Apalis attempt counter).
+    /// Total retry attempts reported by the active queue backend.
     /// Includes both successful and failed attempts.
     pub total_retries: u32,
 
@@ -61,6 +63,10 @@ pub struct StatusCheckContext {
 
     /// The network type for this transaction.
     pub network_type: NetworkType,
+
+    /// Optional metadata from the job that triggered this status check.
+    /// Queue retries preserve this metadata, so handlers may inspect it on every delivery.
+    pub job_metadata: Option<HashMap<String, String>>,
 }
 
 impl Default for StatusCheckContext {
@@ -72,6 +78,7 @@ impl Default for StatusCheckContext {
             max_consecutive_failures: EVM_MAX_CONSECUTIVE_STATUS_FAILURES,
             max_total_failures: EVM_MAX_TOTAL_STATUS_FAILURES,
             network_type: NetworkType::Evm,
+            job_metadata: None,
         }
     }
 }
@@ -83,7 +90,7 @@ impl StatusCheckContext {
     ///
     /// * `consecutive_failures` - Current count of consecutive failures
     /// * `total_failures` - Total count of all failures
-    /// * `total_retries` - Total Apalis retry attempts (includes successes)
+    /// * `total_retries` - Retry attempts reported by the active queue backend
     /// * `max_consecutive_failures` - Network-specific consecutive max before force-finalization
     /// * `max_total_failures` - Network-specific total max (safety net)
     /// * `network_type` - The blockchain network type
@@ -102,7 +109,14 @@ impl StatusCheckContext {
             max_consecutive_failures,
             max_total_failures,
             network_type,
+            job_metadata: None,
         }
+    }
+
+    /// Attaches job metadata to this context (e.g., nonce recovery hints).
+    pub fn with_job_metadata(mut self, metadata: Option<HashMap<String, String>>) -> Self {
+        self.job_metadata = metadata;
+        self
     }
 
     /// Determines if the circuit breaker should force-finalize the transaction.

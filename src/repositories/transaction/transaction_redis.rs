@@ -1,7 +1,7 @@
 //! Redis-backed implementation of the TransactionRepository.
 
 use crate::config::ServerConfig;
-use crate::constants::FINAL_TRANSACTION_STATUSES;
+use crate::constants::{ALL_TRANSACTION_STATUSES, FINAL_TRANSACTION_STATUSES};
 use crate::domain::transaction::common::is_final_state;
 use crate::metrics::{
     TRANSACTIONS_BY_STATUS, TRANSACTIONS_CREATED, TRANSACTIONS_FAILED,
@@ -15,25 +15,54 @@ use crate::models::{
 };
 use crate::repositories::redis_base::RedisRepository;
 use crate::repositories::{
-    BatchDeleteResult, BatchRetrievalResult, PaginatedResult, Repository, TransactionDeleteRequest,
-    TransactionRepository,
+    BatchDeleteResult, BatchRetrievalResult, IdempotencyRecord, PaginatedResult, Repository,
+    TransactionDeleteRequest, TransactionRepository,
 };
 use crate::utils::RedisConnections;
 use async_trait::async_trait;
 use chrono::Utc;
 use redis::{AsyncCommands, Script};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
+
+#[cfg(test)]
+thread_local! {
+    static DISCARD_PATCH_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_PATCH_INDEXES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 const RELAYER_PREFIX: &str = "relayer";
 const TX_PREFIX: &str = "tx";
 const STATUS_PREFIX: &str = "status";
 const STATUS_SORTED_PREFIX: &str = "status_sorted";
 const NONCE_PREFIX: &str = "nonce";
+const IDEMPOTENCY_PREFIX: &str = "idempotency";
 const TX_TO_RELAYER_PREFIX: &str = "tx_to_relayer";
 const RELAYER_LIST_KEY: &str = "relayer_list";
 const TX_BY_CREATED_AT_PREFIX: &str = "tx_by_created_at";
+const STALE_INDEX_MIN_AGE_SECS: i64 = 3600;
+const STALE_INDEX_PAGE_SIZE: usize = 100;
+const MAX_STALE_INDEX_RECONCILE_ITERATIONS_PER_STATUS: u32 = 1500;
+const NON_FINAL_STATUS_INDEXES: &[TransactionStatus] = &[
+    TransactionStatus::Pending,
+    TransactionStatus::Sent,
+    TransactionStatus::Submitted,
+    TransactionStatus::Mined,
+];
+
+/// How `reconcile_status_index` repairs a stale entry for a given index.
+#[derive(Clone, Copy, PartialEq)]
+enum ReconcileMode {
+    /// Non-final index: promote finalized transactions into their final index
+    /// and leave active (still non-final) mismatches for finalization to repair.
+    Promote,
+    /// Final index: only purge entries whose body is gone. A present body is
+    /// authoritative, so it is left untouched (cross-final mismatches self-heal
+    /// at cleanup). Never re-adds an entry to another index.
+    PurgeOrphans,
+}
 
 #[derive(Clone)]
 pub struct RedisTransactionRepository {
@@ -44,6 +73,281 @@ pub struct RedisTransactionRepository {
 impl RedisRepository for RedisTransactionRepository {}
 
 impl RedisTransactionRepository {
+    async fn apply_patch(
+        &self,
+        tx_id: String,
+        update: TransactionUpdateRequest,
+        expected_version: Option<u64>,
+    ) -> Result<TransactionRepoModel, RepositoryError> {
+        // Serialize only the non-None fields as a JSON patch.
+        let patch_json = serde_json::to_string(&update).map_err(|e| {
+            RepositoryError::InvalidData(format!("Failed to serialize update patch: {e}"))
+        })?;
+
+        // If the update sets a final status, compute delete_at in Rust (depends on server config)
+        // and include it in the patch so the Lua script applies it atomically.
+        let delete_at_value = if let Some(ref status) = update.status {
+            if FINAL_TRANSACTION_STATUSES.contains(status) {
+                let expiration_hours = ServerConfig::get_transaction_expiration_hours();
+                let seconds = (expiration_hours * 3600.0) as i64;
+                let delete_time = Utc::now() + chrono::Duration::seconds(seconds);
+                Some(delete_time.to_rfc3339())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let delete_at_arg = delete_at_value.as_deref().unwrap_or("");
+        // The Lua script only decodes ARGV[5] on a status change, so skip
+        // building the metadata for non-status patches.
+        let index_metadata_json = if update.status.is_some() {
+            self.partial_update_index_metadata(&tx_id, &update)?
+        } else {
+            String::new()
+        };
+
+        let (lookup_key, key_prefix, key_suffix) = self.tx_key_parts(&tx_id);
+
+        // Lua script: atomically applies a JSON patch to the stored transaction.
+        // Guards: rejects status changes on already-finalized transactions.
+        // Returns a two-element array {old_json, new_json} so Rust has the full
+        // pre-update state for index cleanup and metrics.
+        // Returns false if tx not found.
+        let patch_script = Script::new(
+            r#"
+            local relayer_id = redis.call('GET', KEYS[1])
+            if not relayer_id then return false end
+
+            local tx_key = ARGV[1] .. relayer_id .. ARGV[2]
+            local current = redis.call('GET', tx_key)
+            if not current then return false end
+
+            local tx = cjson.decode(current)
+            local patch = cjson.decode(ARGV[3])
+            if ARGV[6] ~= '' and (tx["version"] or 0) ~= tonumber(ARGV[6]) then
+                -- A retry after a lost reply finds its own write as the latest one.
+                if tx["write_token"] == ARGV[7] then return {current, current} end
+                return {current}
+            end
+
+            -- Guard: reject status changes on finalized transactions.
+            -- A stale worker must not resurrect a tx that another worker
+            -- already moved to a terminal state.
+            local final_states = {confirmed=true, failed=true, expired=true, canceled=true}
+            if final_states[tx["status"]] and patch["status"] then
+                return {current, current}
+            end
+
+            local old_snapshot = current
+            local old_status = tx["status"]
+
+            -- lua-cjson cannot distinguish empty Lua tables from empty
+            -- arrays, so a decode/encode round-trip turns [] into {}.
+            -- Record which keys held [] in the stored doc and the patch
+            -- so we can restore them after cjson.encode.
+            -- NOTE: this relies on each array-typed field having a unique key
+            -- name across the entire JSON document (including nested objects).
+            -- If the model ever introduces duplicate key names at different
+            -- nesting levels (e.g. metadata.hashes), the gsub below could
+            -- restore the wrong occurrence.
+            local empty_arrs = {}
+            for k in string.gmatch(current, '"([^"]+)"%s*:%s*%[%s*%]') do
+                empty_arrs[k] = true
+            end
+            for k in string.gmatch(ARGV[3], '"([^"]+)"%s*:%s*%[%s*%]') do
+                empty_arrs[k] = true
+            end
+
+            -- Read the old nonce before the patch replaces network_data.
+            local function evm_nonce(data)
+                if data and data["network_data"] == "Evm" then return data["data"]["nonce"] end
+            end
+            local old_nonce = evm_nonce(tx["network_data"])
+
+            -- Breaker counters are written only by their own scripts, which do
+            -- not bump the version. Keep the stored values so a metadata patch
+            -- built from an older snapshot cannot roll them back.
+            local kept_cf, kept_tf = 0, 0
+            if type(tx["metadata"]) == 'table' then
+                kept_cf = tx["metadata"]["consecutive_failures"] or 0
+                kept_tf = tx["metadata"]["total_failures"] or 0
+            end
+
+            for k, v in pairs(patch) do
+                tx[k] = v
+            end
+
+            if type(patch["metadata"]) == 'table' then
+                tx["metadata"]["consecutive_failures"] = kept_cf
+                tx["metadata"]["total_failures"] = kept_tf
+            end
+
+            -- Apply delete_at if transitioning to a final state and not already set
+            if ARGV[4] ~= '' and (not tx["delete_at"] or tx["delete_at"] == cjson.null) then
+                tx["delete_at"] = ARGV[4]
+            end
+
+            tx["version"] = (tx["version"] or 0) + 1
+            tx["write_token"] = ARGV[7]
+            local updated = cjson.encode(tx)
+            local new_status = tx["status"]
+
+            -- Restore empty arrays that cjson.encode converted to {}
+            for k, _ in pairs(empty_arrs) do
+                updated = string.gsub(
+                    updated, '"'..k..'"%s*:%s*{}', '"'..k..'":[]', 1
+                )
+            end
+
+            local index_meta = nil
+            if patch["status"] and new_status ~= old_status then
+                index_meta = cjson.decode(ARGV[5])
+            end
+
+            -- Persist nonce ownership with the body, including after a lost reply.
+            local new_nonce = evm_nonce(tx["network_data"])
+            local nonce_prefix = ARGV[1] .. relayer_id .. ':nonce:'
+            if old_nonce and old_nonce ~= cjson.null and old_nonce ~= new_nonce then
+                redis.call('DEL', nonce_prefix .. string.format('%.0f', old_nonce))
+            end
+            if new_nonce and new_nonce ~= cjson.null then
+                redis.call('SET', nonce_prefix .. string.format('%.0f', new_nonce), tx["id"])
+            end
+
+            redis.call('SET', tx_key, updated)
+
+            if index_meta then
+                local tx_id = index_meta["tx_id"]
+                local new_status_sorted_suffix = index_meta["sorted"][new_status]
+                local old_status_sorted_suffix = index_meta["sorted"][old_status]
+                local old_status_legacy_suffix = index_meta["legacy"][old_status]
+
+                if new_status_sorted_suffix then
+                    local score = nil
+                    if new_status == "confirmed" and index_meta["confirmed_score"] ~= "" then
+                        score = index_meta["confirmed_score"]
+                    else
+                        local created_key = ARGV[1] .. relayer_id .. index_meta["created_key_suffix"]
+                        score = redis.call('ZSCORE', created_key, tx_id)
+                        if not score then score = 0 end
+                    end
+
+                    redis.call('ZADD', ARGV[1] .. relayer_id .. new_status_sorted_suffix, score, tx_id)
+                end
+
+                if old_status_sorted_suffix then
+                    redis.call('ZREM', ARGV[1] .. relayer_id .. old_status_sorted_suffix, tx_id)
+                end
+                if old_status_legacy_suffix then
+                    redis.call('SREM', ARGV[1] .. relayer_id .. old_status_legacy_suffix, tx_id)
+                end
+
+                if final_states[new_status] then
+                    for _, status in ipairs(index_meta["nonfinal"]) do
+                        local sorted_suffix = index_meta["sorted"][status]
+                        local legacy_suffix = index_meta["legacy"][status]
+                        if sorted_suffix then
+                            redis.call('ZREM', ARGV[1] .. relayer_id .. sorted_suffix, tx_id)
+                        end
+                        if legacy_suffix then
+                            redis.call('SREM', ARGV[1] .. relayer_id .. legacy_suffix, tx_id)
+                        end
+                    end
+                end
+            end
+
+            return {old_snapshot, updated}
+            "#,
+        );
+
+        let expected_arg = expected_version.map(|v| v.to_string()).unwrap_or_default();
+        // Stored with the write; the script retry uses it to recognise its own write.
+        let write_token = uuid::Uuid::new_v4().to_string();
+        let result: Option<Vec<String>> = self
+            .run_script_with_retry_vec(
+                &patch_script,
+                &lookup_key,
+                &key_prefix,
+                &key_suffix,
+                &[
+                    &patch_json,
+                    delete_at_arg,
+                    &index_metadata_json,
+                    &expected_arg,
+                    &write_token,
+                ],
+                "partial_update",
+            )
+            .await?;
+
+        let parts = result.ok_or_else(|| {
+            RepositoryError::NotFound(format!("Transaction with ID {tx_id} not found"))
+        })?;
+
+        if parts.len() == 1 {
+            return Err(RepositoryError::ConcurrentUpdateConflict(tx_id));
+        }
+        if parts.len() != 2 {
+            return Err(RepositoryError::UnexpectedError(format!(
+                "partial_update script returned {} elements, expected 2",
+                parts.len()
+            )));
+        }
+
+        let old_json = &parts[0];
+        let new_json = &parts[1];
+
+        let original_tx =
+            self.deserialize_entity::<TransactionRepoModel>(old_json, &tx_id, "transaction")?;
+        let updated_tx =
+            self.deserialize_entity::<TransactionRepoModel>(new_json, &tx_id, "transaction")?;
+
+        if old_json == new_json {
+            return Ok(updated_tx);
+        }
+
+        // Refresh the relayer list and created_at indexes. The Lua script above
+        // already wrote the status sets and the nonce key with the body, so
+        // they are left out: a late pipeline must not restore an old owner.
+        #[cfg(test)]
+        let inject = FAIL_PATCH_INDEXES.with(|flag| flag.replace(false));
+        #[cfg(not(test))]
+        let inject = false;
+        let indexed = if inject {
+            Err(RepositoryError::ConnectionError("injected".into()))
+        } else {
+            self.update_indexes(&updated_tx, Some(&original_tx), false)
+                .await
+        };
+        // The script already wrote the body, status sets and nonce key, and
+        // create wrote the rest. Report the applied write: a caller that sees
+        // an error stops, and a release write would then skip its send.
+        if let Err(e) = indexed {
+            warn!(
+                tx_id = %tx_id,
+                error = %e,
+                "patch applied but index refresh failed; returning the applied write"
+            );
+        }
+
+        debug!(tx_id = %tx_id, "successfully updated transaction via patch");
+
+        // Track metrics only when the persisted status actually changed.
+        // The Lua script may silently reject a status patch on already-final
+        // transactions, so we compare the deserialized before/after states.
+        if original_tx.status != updated_tx.status {
+            self.track_status_change_metrics(
+                &original_tx,
+                &updated_tx,
+                &original_tx.status,
+                &updated_tx.status,
+            );
+        }
+
+        Ok(updated_tx)
+    }
+
     pub fn new(
         connections: Arc<RedisConnections>,
         key_prefix: String,
@@ -79,8 +383,11 @@ impl RedisTransactionRepository {
     /// Generate key for relayer status index (legacy SET): relayer:{relayer_id}:status:{status}
     fn relayer_status_key(&self, relayer_id: &str, status: &TransactionStatus) -> String {
         format!(
-            "{}:{}:{}:{}:{}",
-            self.key_prefix, RELAYER_PREFIX, relayer_id, STATUS_PREFIX, status
+            "{}:{}:{}{}",
+            self.key_prefix,
+            RELAYER_PREFIX,
+            relayer_id,
+            Self::relayer_status_key_suffix(status)
         )
     }
 
@@ -88,9 +395,20 @@ impl RedisTransactionRepository {
     /// Score is created_at timestamp in milliseconds for efficient ordering.
     fn relayer_status_sorted_key(&self, relayer_id: &str, status: &TransactionStatus) -> String {
         format!(
-            "{}:{}:{}:{}:{}",
-            self.key_prefix, RELAYER_PREFIX, relayer_id, STATUS_SORTED_PREFIX, status
+            "{}:{}:{}{}",
+            self.key_prefix,
+            RELAYER_PREFIX,
+            relayer_id,
+            Self::relayer_status_sorted_key_suffix(status)
         )
+    }
+
+    fn relayer_status_key_suffix(status: &TransactionStatus) -> String {
+        format!(":{STATUS_PREFIX}:{status}")
+    }
+
+    fn relayer_status_sorted_key_suffix(status: &TransactionStatus) -> String {
+        format!(":{STATUS_SORTED_PREFIX}:{status}")
     }
 
     /// Generate key for relayer nonce index: relayer:{relayer_id}:nonce:{nonce}
@@ -98,6 +416,15 @@ impl RedisTransactionRepository {
         format!(
             "{}:{}:{}:{}:{}",
             self.key_prefix, RELAYER_PREFIX, relayer_id, NONCE_PREFIX, nonce
+        )
+    }
+
+    /// Generate key for relayer idempotency entry:
+    /// relayer:{relayer_id}:idempotency:{key}
+    fn relayer_idempotency_key(&self, relayer_id: &str, key: &str) -> String {
+        format!(
+            "{}:{}:{}:{}:{}",
+            self.key_prefix, RELAYER_PREFIX, relayer_id, IDEMPOTENCY_PREFIX, key
         )
     }
 
@@ -109,9 +436,16 @@ impl RedisTransactionRepository {
     /// Generate key for relayer's sorted set by created_at: relayer:{relayer_id}:tx_by_created_at
     fn relayer_tx_by_created_at_key(&self, relayer_id: &str) -> String {
         format!(
-            "{}:{}:{}:{}",
-            self.key_prefix, RELAYER_PREFIX, relayer_id, TX_BY_CREATED_AT_PREFIX
+            "{}:{}:{}{}",
+            self.key_prefix,
+            RELAYER_PREFIX,
+            relayer_id,
+            Self::relayer_tx_by_created_at_key_suffix()
         )
+    }
+
+    fn relayer_tx_by_created_at_key_suffix() -> String {
+        format!(":{TX_BY_CREATED_AT_PREFIX}")
     }
 
     /// Returns the components needed for Lua scripts to resolve a tx key from
@@ -123,6 +457,94 @@ impl RedisTransactionRepository {
         let key_prefix = format!("{}:{}:", self.key_prefix, RELAYER_PREFIX);
         let key_suffix = format!(":{TX_PREFIX}:{tx_id}");
         (lookup_key, key_prefix, key_suffix)
+    }
+
+    /// Like [`Repository::get_by_id`], but reading through the given pool.
+    /// Callers that need read-your-writes consistency pass the primary pool.
+    async fn get_by_id_on(
+        &self,
+        pool: &Arc<deadpool_redis::Pool>,
+        id: String,
+        context: &str,
+    ) -> Result<TransactionRepoModel, RepositoryError> {
+        if id.is_empty() {
+            return Err(RepositoryError::InvalidData(
+                "Transaction ID cannot be empty".to_string(),
+            ));
+        }
+
+        let mut conn = self.get_connection(pool, context).await?;
+        debug!(tx_id = %id, "fetching transaction");
+
+        let reverse_key = self.tx_to_relayer_key(&id);
+        let relayer_id: Option<String> = conn
+            .get(&reverse_key)
+            .await
+            .map_err(|e| self.map_redis_error(e, "get_transaction_reverse_lookup"))?;
+
+        let relayer_id = match relayer_id {
+            Some(relayer_id) => relayer_id,
+            None => {
+                debug!(tx_id = %id, "transaction not found (no reverse lookup)");
+                return Err(RepositoryError::NotFound(format!(
+                    "Transaction with ID {id} not found"
+                )));
+            }
+        };
+
+        let key = self.tx_key(&relayer_id, &id);
+        let value: Option<String> = conn
+            .get(&key)
+            .await
+            .map_err(|e| self.map_redis_error(e, "get_transaction_by_id"))?;
+
+        match value {
+            Some(json) => {
+                let tx =
+                    self.deserialize_entity::<TransactionRepoModel>(&json, &id, "transaction")?;
+                debug!(tx_id = %id, "successfully fetched transaction");
+                Ok(tx)
+            }
+            None => {
+                debug!(tx_id = %id, "transaction not found");
+                Err(RepositoryError::NotFound(format!(
+                    "Transaction with ID {id} not found"
+                )))
+            }
+        }
+    }
+
+    /// Like [`TransactionRepository::find_by_nonce`], but reading through the given pool.
+    async fn find_by_nonce_on(
+        &self,
+        pool: &Arc<deadpool_redis::Pool>,
+        relayer_id: &str,
+        nonce: u64,
+        context: &str,
+    ) -> Result<Option<TransactionRepoModel>, RepositoryError> {
+        let mut conn = self.get_connection(pool, context).await?;
+        let nonce_key = self.relayer_nonce_key(relayer_id, nonce);
+
+        // Get transaction ID with this nonce for this relayer (should be single value)
+        let tx_id: Option<String> = conn
+            .get(nonce_key)
+            .await
+            .map_err(|e| self.map_redis_error(e, context))?;
+        // Release before the nested lookup takes a connection from the same pool.
+        drop(conn);
+
+        match tx_id {
+            Some(tx_id) => match self.get_by_id_on(pool, tx_id, context).await {
+                Ok(tx) => Ok(Some(tx)),
+                Err(RepositoryError::NotFound(_)) => {
+                    // Transaction was deleted but index wasn't cleaned up
+                    warn!(relayer_id = %relayer_id, nonce = %nonce, "stale nonce index found for relayer");
+                    Ok(None)
+                }
+                Err(e) => Err(e),
+            },
+            None => Ok(None),
+        }
     }
 
     /// Executes an atomic Lua script with retry/backoff for transient Redis failures.
@@ -218,6 +640,8 @@ impl RedisTransactionRepository {
         const MAX_RETRIES: u32 = 3;
         const BASE_BACKOFF_MS: u64 = 100;
 
+        #[cfg(test)]
+        let mut discard_reply = DISCARD_PATCH_REPLY.with(|flag| flag.replace(false));
         let mut last_error = None;
 
         for attempt in 0..MAX_RETRIES {
@@ -251,7 +675,14 @@ impl RedisTransactionRepository {
                 .invoke_async::<Option<Vec<String>>>(&mut conn)
                 .await
             {
-                Ok(result) => return Ok(result),
+                Ok(result) => {
+                    #[cfg(test)]
+                    if discard_reply {
+                        discard_reply = false;
+                        continue;
+                    }
+                    return Ok(result);
+                }
                 Err(e) => {
                     last_error = Some(self.map_redis_error(e, op_name));
                     if attempt < MAX_RETRIES - 1 {
@@ -293,9 +724,209 @@ impl RedisTransactionRepository {
         self.timestamp_to_score(&tx.created_at)
     }
 
+    fn status_json_key(status: &TransactionStatus) -> Result<String, RepositoryError> {
+        let value = serde_json::to_value(status).map_err(|e| {
+            RepositoryError::InvalidData(format!("Failed to serialize transaction status: {e}"))
+        })?;
+
+        value.as_str().map(str::to_string).ok_or_else(|| {
+            RepositoryError::InvalidData("Transaction status serialized as non-string".to_string())
+        })
+    }
+
+    fn partial_update_index_metadata(
+        &self,
+        tx_id: &str,
+        update: &TransactionUpdateRequest,
+    ) -> Result<String, RepositoryError> {
+        let mut sorted_suffixes = serde_json::Map::new();
+        let mut legacy_suffixes = serde_json::Map::new();
+
+        for status in ALL_TRANSACTION_STATUSES {
+            let status_key = Self::status_json_key(status)?;
+            sorted_suffixes.insert(
+                status_key.clone(),
+                serde_json::Value::String(Self::relayer_status_sorted_key_suffix(status)),
+            );
+            legacy_suffixes.insert(
+                status_key,
+                serde_json::Value::String(Self::relayer_status_key_suffix(status)),
+            );
+        }
+
+        let nonfinal_statuses = NON_FINAL_STATUS_INDEXES
+            .iter()
+            .map(Self::status_json_key)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let confirmed_score = if update.status.as_ref() == Some(&TransactionStatus::Confirmed) {
+            update
+                .confirmed_at
+                .as_deref()
+                .map(|confirmed_at| self.timestamp_to_score(confirmed_at).to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        serde_json::to_string(&serde_json::json!({
+            "sorted": sorted_suffixes,
+            "legacy": legacy_suffixes,
+            "nonfinal": nonfinal_statuses,
+            "created_key_suffix": Self::relayer_tx_by_created_at_key_suffix(),
+            "confirmed_score": confirmed_score,
+            "tx_id": tx_id,
+        }))
+        .map_err(|e| {
+            RepositoryError::InvalidData(format!(
+                "Failed to serialize partial update index metadata: {e}"
+            ))
+        })
+    }
+
+    async fn reconcile_status_index(
+        &self,
+        relayer_id: &str,
+        index_status: &TransactionStatus,
+        cutoff_ms: i64,
+        mode: ReconcileMode,
+    ) -> Result<usize, RepositoryError> {
+        let sorted_key = self.relayer_status_sorted_key(relayer_id, index_status);
+        let legacy_key = self.relayer_status_key(relayer_id, index_status);
+        let mut offset = 0usize;
+        let mut total_repaired = 0usize;
+        let mut iterations = 0u32;
+
+        loop {
+            if iterations >= MAX_STALE_INDEX_RECONCILE_ITERATIONS_PER_STATUS {
+                warn!(
+                    relayer_id = %relayer_id,
+                    status = %index_status,
+                    iterations,
+                    total_repaired,
+                    "reached max stale status-index reconciliation iterations, stopping"
+                );
+                break;
+            }
+            iterations += 1;
+
+            let ids: Vec<String> = {
+                let mut conn = self
+                    .get_connection(
+                        self.connections.primary(),
+                        "reconcile_stale_status_indexes_scan",
+                    )
+                    .await?;
+
+                redis::cmd("ZRANGEBYSCORE")
+                    .arg(&sorted_key)
+                    .arg("-inf")
+                    .arg(cutoff_ms)
+                    .arg("LIMIT")
+                    .arg(offset)
+                    .arg(STALE_INDEX_PAGE_SIZE)
+                    .query_async(&mut conn)
+                    .await
+                    .map_err(|e| self.map_redis_error(e, "reconcile_stale_status_indexes_scan"))?
+            };
+
+            if ids.is_empty() {
+                break;
+            }
+
+            let batch = self.get_transactions_by_ids(&ids).await?;
+            let failed_ids: HashSet<&str> = batch.failed_ids.iter().map(String::as_str).collect();
+            let transactions_by_id: HashMap<&str, &TransactionRepoModel> = batch
+                .results
+                .iter()
+                .map(|tx| (tx.id.as_str(), tx))
+                .collect();
+
+            let mut pipe = redis::pipe();
+            pipe.atomic();
+            let mut repaired_on_page = 0usize;
+
+            for tx_id in &ids {
+                if failed_ids.contains(tx_id.as_str()) {
+                    pipe.zrem(&sorted_key, tx_id);
+                    pipe.srem(&legacy_key, tx_id);
+                    repaired_on_page += 1;
+                    continue;
+                }
+
+                // Final indexes are terminal: a present body is authoritative.
+                // Body-less orphans are already removed by the arm above; a
+                // cross-final mismatch self-heals at cleanup, so never promote
+                // (zadd) here — that is the very race this sweep guards against.
+                if mode == ReconcileMode::PurgeOrphans {
+                    continue;
+                }
+
+                let Some(tx) = transactions_by_id.get(tx_id.as_str()) else {
+                    warn!(
+                        relayer_id = %relayer_id,
+                        status = %index_status,
+                        tx_id = %tx_id,
+                        "transaction body could not be reconciled from stale status index"
+                    );
+                    continue;
+                };
+
+                if FINAL_TRANSACTION_STATUSES.contains(&tx.status) && tx.status != *index_status {
+                    let final_status_key =
+                        self.relayer_status_sorted_key(&tx.relayer_id, &tx.status);
+                    let final_status_score = self.status_sorted_score(tx);
+
+                    pipe.zrem(&sorted_key, tx_id);
+                    pipe.srem(&legacy_key, tx_id);
+                    pipe.zadd(&final_status_key, tx_id, final_status_score);
+                    repaired_on_page += 1;
+                } else if tx.status != *index_status {
+                    // Non-final mismatches may be active transitions; finalization
+                    // is the durable repair point, so do not move them here.
+                    warn!(
+                        relayer_id = %relayer_id,
+                        index_status = %index_status,
+                        body_status = %tx.status,
+                        tx_id = %tx_id,
+                        "skipping non-final transaction status-index mismatch"
+                    );
+                }
+            }
+
+            if repaired_on_page > 0 {
+                let mut conn = self
+                    .get_connection(
+                        self.connections.primary(),
+                        "reconcile_stale_status_indexes_update",
+                    )
+                    .await?;
+                pipe.query_async::<()>(&mut conn).await.map_err(|e| {
+                    self.map_redis_error(e, "reconcile_stale_status_indexes_update")
+                })?;
+                total_repaired += repaired_on_page;
+            } else {
+                offset += ids.len();
+            }
+        }
+
+        Ok(total_repaired)
+    }
+
     /// Batch fetch transactions by IDs using reverse lookup
     async fn get_transactions_by_ids(
         &self,
+        ids: &[String],
+    ) -> Result<BatchRetrievalResult<TransactionRepoModel>, RepositoryError> {
+        self.get_transactions_by_ids_on(self.connections.reader(), ids)
+            .await
+    }
+
+    /// Like [`Self::get_transactions_by_ids`], but reading through the given pool.
+    /// Recovery paths pass the primary pool for read-your-writes consistency.
+    async fn get_transactions_by_ids_on(
+        &self,
+        pool: &Arc<deadpool_redis::Pool>,
         ids: &[String],
     ) -> Result<BatchRetrievalResult<TransactionRepoModel>, RepositoryError> {
         if ids.is_empty() {
@@ -307,7 +938,7 @@ impl RedisTransactionRepository {
         }
 
         let mut conn = self
-            .get_connection(self.connections.reader(), "batch_fetch_transactions")
+            .get_connection(pool, "batch_fetch_transactions")
             .await?;
 
         let reverse_keys: Vec<String> = ids.iter().map(|id| self.tx_to_relayer_key(id)).collect();
@@ -512,10 +1143,17 @@ impl RedisTransactionRepository {
     }
 
     /// Update indexes atomically with comprehensive error handling
+    ///
+    /// `include_status_indexes` must be false when the caller already maintained
+    /// the status sorted sets atomically (the partial_update Lua script): replaying
+    /// them here from a possibly stale snapshot can race a concurrent transition
+    /// and re-add an index entry the other writer just removed.
     async fn update_indexes(
         &self,
         tx: &TransactionRepoModel,
         old_tx: Option<&TransactionRepoModel>,
+        // false after a patch: its Lua script owns the status sets and nonce key.
+        include_status_indexes: bool,
     ) -> Result<(), RepositoryError> {
         let mut conn = self
             .get_connection(self.connections.primary(), "update_indexes")
@@ -529,18 +1167,23 @@ impl RedisTransactionRepository {
         let relayer_list_key = self.relayer_list_key();
         pipe.sadd(&relayer_list_key, &tx.relayer_id);
 
-        // Compute scores for sorted sets
-        // Status sorted set: uses confirmed_at for Confirmed status, created_at for others
-        let status_score = self.status_sorted_score(tx);
         // Global tx_by_created_at: always uses created_at for consistent ordering
         let created_at_score = self.timestamp_to_score(&tx.created_at);
 
-        // Handle status index updates - write to SORTED SET (new format)
-        let new_status_sorted_key = self.relayer_status_sorted_key(&tx.relayer_id, &tx.status);
-        pipe.zadd(&new_status_sorted_key, &tx.id, status_score);
-        debug!(tx_id = %tx.id, status = %tx.status, score = %status_score, "added transaction to status sorted set");
+        if include_status_indexes {
+            // Status sorted set: uses confirmed_at for Confirmed status, created_at for others
+            let status_score = self.status_sorted_score(tx);
 
-        if let Some(nonce) = self.extract_nonce(&tx.network_data) {
+            // Handle status index updates - write to SORTED SET (new format)
+            let new_status_sorted_key = self.relayer_status_sorted_key(&tx.relayer_id, &tx.status);
+            pipe.zadd(&new_status_sorted_key, &tx.id, status_score);
+            debug!(tx_id = %tx.id, status = %tx.status, score = %status_score, "added transaction to status sorted set");
+        }
+
+        if let Some(nonce) = self
+            .extract_nonce(&tx.network_data)
+            .filter(|_| include_status_indexes)
+        {
             let nonce_key = self.relayer_nonce_key(&tx.relayer_id, nonce);
             pipe.set(&nonce_key, &tx.id);
             debug!(tx_id = %tx.id, nonce = %nonce, "added nonce index for transaction");
@@ -553,7 +1196,7 @@ impl RedisTransactionRepository {
 
         // Remove old indexes if updating
         if let Some(old) = old_tx {
-            if old.status != tx.status {
+            if include_status_indexes && old.status != tx.status {
                 // Remove from old status sorted set (new format)
                 let old_status_sorted_key =
                     self.relayer_status_sorted_key(&old.relayer_id, &old.status);
@@ -567,7 +1210,10 @@ impl RedisTransactionRepository {
             }
 
             // Handle nonce index cleanup
-            if let Some(old_nonce) = self.extract_nonce(&old.network_data) {
+            if let Some(old_nonce) = self
+                .extract_nonce(&old.network_data)
+                .filter(|_| include_status_indexes)
+            {
                 let new_nonce = self.extract_nonce(&tx.network_data);
                 if Some(old_nonce) != new_nonce {
                     let old_nonce_key = self.relayer_nonce_key(&old.relayer_id, old_nonce);
@@ -694,6 +1340,7 @@ impl RedisTransactionRepository {
         let is_final = is_final_state(new_status);
 
         if !was_final && is_final {
+            let previous_status = format!("{old_status:?}").to_lowercase();
             let meta = updated_tx.metadata.as_ref();
             let had_insufficient_fee = meta.is_some_and(|m| m.insufficient_fee_retries > 0);
             let had_try_again_later = meta.is_some_and(|m| m.try_again_later_retries > 0);
@@ -772,17 +1419,32 @@ impl RedisTransactionRepository {
                         })
                         .unwrap_or("failed");
                     TRANSACTIONS_FAILED
-                        .with_label_values(&[relayer_id, &network_type, failure_reason])
+                        .with_label_values(&[
+                            relayer_id,
+                            &network_type,
+                            failure_reason,
+                            &previous_status,
+                        ])
                         .inc();
                 }
                 TransactionStatus::Expired => {
                     TRANSACTIONS_FAILED
-                        .with_label_values(&[relayer_id, &network_type, "expired"])
+                        .with_label_values(&[
+                            relayer_id,
+                            &network_type,
+                            "expired",
+                            &previous_status,
+                        ])
                         .inc();
                 }
                 TransactionStatus::Canceled => {
                     TRANSACTIONS_FAILED
-                        .with_label_values(&[relayer_id, &network_type, "canceled"])
+                        .with_label_values(&[
+                            relayer_id,
+                            &network_type,
+                            "canceled",
+                            &previous_status,
+                        ])
                         .inc();
                 }
                 _ => {}
@@ -860,7 +1522,7 @@ impl Repository<TransactionRepoModel, String> for RedisTransactionRepository {
             .map_err(|e| self.map_redis_error(e, "create_transaction"))?;
 
         // Update indexes separately to handle partial failures gracefully
-        if let Err(e) = self.update_indexes(&entity, None).await {
+        if let Err(e) = self.update_indexes(&entity, None, true).await {
             error!(tx_id = %entity.id, error = %e, "failed to update indexes for new transaction");
             return Err(e);
         }
@@ -884,54 +1546,8 @@ impl Repository<TransactionRepoModel, String> for RedisTransactionRepository {
     }
 
     async fn get_by_id(&self, id: String) -> Result<TransactionRepoModel, RepositoryError> {
-        if id.is_empty() {
-            return Err(RepositoryError::InvalidData(
-                "Transaction ID cannot be empty".to_string(),
-            ));
-        }
-
-        let mut conn = self
-            .get_connection(self.connections.reader(), "get_by_id")
-            .await?;
-
-        debug!(tx_id = %id, "fetching transaction");
-
-        let reverse_key = self.tx_to_relayer_key(&id);
-        let relayer_id: Option<String> = conn
-            .get(&reverse_key)
+        self.get_by_id_on(self.connections.reader(), id, "get_by_id")
             .await
-            .map_err(|e| self.map_redis_error(e, "get_transaction_reverse_lookup"))?;
-
-        let relayer_id = match relayer_id {
-            Some(relayer_id) => relayer_id,
-            None => {
-                debug!(tx_id = %id, "transaction not found (no reverse lookup)");
-                return Err(RepositoryError::NotFound(format!(
-                    "Transaction with ID {id} not found"
-                )));
-            }
-        };
-
-        let key = self.tx_key(&relayer_id, &id);
-        let value: Option<String> = conn
-            .get(&key)
-            .await
-            .map_err(|e| self.map_redis_error(e, "get_transaction_by_id"))?;
-
-        match value {
-            Some(json) => {
-                let tx =
-                    self.deserialize_entity::<TransactionRepoModel>(&json, &id, "transaction")?;
-                debug!(tx_id = %id, "successfully fetched transaction");
-                Ok(tx)
-            }
-            None => {
-                debug!(tx_id = %id, "transaction not found");
-                Err(RepositoryError::NotFound(format!(
-                    "Transaction with ID {id} not found"
-                )))
-            }
-        }
     }
 
     // Unoptimized implementation of list_paginated. Rarely used. find_by_relayer_id is preferred.
@@ -1087,7 +1703,7 @@ impl Repository<TransactionRepoModel, String> for RedisTransactionRepository {
             .map_err(|e| self.map_redis_error(e, "update_transaction"))?;
 
         // Update indexes
-        self.update_indexes(&entity, Some(&old_tx)).await?;
+        self.update_indexes(&entity, Some(&old_tx), true).await?;
 
         debug!(tx_id = %id, "successfully updated transaction");
         Ok(entity)
@@ -1277,6 +1893,14 @@ impl Repository<TransactionRepoModel, String> for RedisTransactionRepository {
 
 #[async_trait]
 impl TransactionRepository for RedisTransactionRepository {
+    async fn get_by_id_on_primary(
+        &self,
+        id: String,
+    ) -> Result<TransactionRepoModel, RepositoryError> {
+        self.get_by_id_on(self.connections.primary(), id, "get_by_id_on_primary")
+            .await
+    }
+
     async fn find_by_relayer_id(
         &self,
         relayer_id: &str,
@@ -1360,9 +1984,12 @@ impl TransactionRepository for RedisTransactionRepository {
             self.ensure_status_sorted_set(relayer_id, status).await?;
         }
 
-        // Now get a connection and collect all IDs
+        // Read through the primary: this feeds recovery paths (nonce/sequence counter
+        // rewinds) that must observe their own just-written resets and freshly persisted
+        // transactions — a lagging read replica could hide an active record and let the
+        // rewind reclaim a sequence that is still in flight.
         let mut conn = self
-            .get_connection(self.connections.reader(), "find_by_status")
+            .get_connection(self.connections.primary(), "find_by_status")
             .await?;
 
         let mut all_ids: Vec<String> = Vec::new();
@@ -1392,8 +2019,11 @@ impl TransactionRepository for RedisTransactionRepository {
         all_ids.sort();
         all_ids.dedup();
 
-        // Fetch all transactions and sort by created_at (newest first)
-        let mut transactions = self.get_transactions_by_ids(&all_ids).await?;
+        // Fetch all transactions and sort by created_at (newest first); bodies are read
+        // from the primary for the same consistency reason as the index scan above
+        let mut transactions = self
+            .get_transactions_by_ids_on(self.connections.primary(), &all_ids)
+            .await?;
 
         // Sort by created_at descending (newest first)
         transactions
@@ -1562,36 +2192,217 @@ impl TransactionRepository for RedisTransactionRepository {
         })
     }
 
+    async fn find_by_status_paginated_filtered(
+        &self,
+        relayer_id: &str,
+        statuses: &[TransactionStatus],
+        query: PaginationQuery,
+        oldest_first: bool,
+        exclude_canceled: bool,
+    ) -> Result<PaginatedResult<TransactionRepoModel>, RepositoryError> {
+        if !exclude_canceled {
+            return self
+                .find_by_status_paginated(relayer_id, statuses, query, oldest_first)
+                .await;
+        }
+
+        // Excluding cancelled-in-progress transactions means removing them BEFORE
+        // counting and paginating, which the per-status sorted-set fast path (zcard +
+        // ZRANGE) cannot do. So for this listing-only path we load all matching
+        // transactions, drop the cancelled ones, then sort/paginate in memory. The hot
+        // internal callers use the unfiltered fast method above.
+        for status in statuses {
+            self.ensure_status_sorted_set(relayer_id, status).await?;
+        }
+
+        let mut conn = self
+            .get_connection(
+                self.connections.reader(),
+                "find_by_status_paginated_filtered",
+            )
+            .await?;
+
+        // Collect all ids (with scores) across the requested statuses.
+        let mut all_ids: Vec<(String, f64)> = Vec::new();
+        for status in statuses {
+            let sorted_key = self.relayer_status_sorted_key(relayer_id, status);
+            let ids_with_scores: Vec<(String, f64)> = redis::cmd("ZRANGE")
+                .arg(&sorted_key)
+                .arg(0)
+                .arg(-1)
+                .arg("WITHSCORES")
+                .query_async(&mut conn)
+                .await
+                .map_err(|e| self.map_redis_error(e, "find_by_status_paginated_filtered"))?;
+            all_ids.extend(ids_with_scores);
+        }
+
+        drop(conn);
+
+        // Dedup across statuses, keeping the extreme score for the sort direction.
+        let mut id_map: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+        for (id, score) in all_ids {
+            id_map
+                .entry(id)
+                .and_modify(|s| {
+                    if oldest_first {
+                        if score < *s {
+                            *s = score
+                        }
+                    } else if score > *s {
+                        *s = score
+                    }
+                })
+                .or_insert(score);
+        }
+
+        let mut sorted_ids: Vec<(String, f64)> = id_map.into_iter().collect();
+        if oldest_first {
+            sorted_ids.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        } else {
+            sorted_ids.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        }
+        let ordered_ids: Vec<String> = sorted_ids.into_iter().map(|(id, _)| id).collect();
+
+        // Load all matching transactions, then filter + paginate, preserving sort order.
+        let fetched = self.get_transactions_by_ids(&ordered_ids).await?;
+        let mut by_id: std::collections::HashMap<String, TransactionRepoModel> = fetched
+            .results
+            .into_iter()
+            .map(|t| (t.id.clone(), t))
+            .collect();
+
+        let filtered: Vec<TransactionRepoModel> = ordered_ids
+            .iter()
+            .filter_map(|id| by_id.remove(id))
+            .filter(|t| t.is_canceled != Some(true))
+            .collect();
+
+        let total = filtered.len() as u64;
+        let start = ((query.page.saturating_sub(1)) * query.per_page) as usize;
+        let items: Vec<TransactionRepoModel> = filtered
+            .into_iter()
+            .skip(start)
+            .take(query.per_page as usize)
+            .collect();
+
+        Ok(PaginatedResult {
+            items,
+            total,
+            page: query.page,
+            per_page: query.per_page,
+        })
+    }
+
     async fn find_by_nonce(
         &self,
         relayer_id: &str,
         nonce: u64,
     ) -> Result<Option<TransactionRepoModel>, RepositoryError> {
-        let mut conn = self
-            .get_connection(self.connections.reader(), "find_by_nonce")
-            .await?;
-        let nonce_key = self.relayer_nonce_key(relayer_id, nonce);
+        self.find_by_nonce_on(
+            self.connections.reader(),
+            relayer_id,
+            nonce,
+            "find_by_nonce",
+        )
+        .await
+    }
 
-        // Get transaction ID with this nonce for this relayer (should be single value)
-        let tx_id: Option<String> = conn
-            .get(nonce_key)
-            .await
-            .map_err(|e| self.map_redis_error(e, "find_by_nonce"))?;
+    async fn find_by_nonce_on_primary(
+        &self,
+        relayer_id: &str,
+        nonce: u64,
+    ) -> Result<Option<TransactionRepoModel>, RepositoryError> {
+        self.find_by_nonce_on(
+            self.connections.primary(),
+            relayer_id,
+            nonce,
+            "find_by_nonce_on_primary",
+        )
+        .await
+    }
 
-        match tx_id {
-            Some(tx_id) => {
-                match self.get_by_id(tx_id.clone()).await {
-                    Ok(tx) => Ok(Some(tx)),
-                    Err(RepositoryError::NotFound(_)) => {
-                        // Transaction was deleted but index wasn't cleaned up
-                        warn!(relayer_id = %relayer_id, nonce = %nonce, "stale nonce index found for relayer");
-                        Ok(None)
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-            None => Ok(None),
+    async fn get_nonce_occupancy(
+        &self,
+        relayer_id: &str,
+        from_nonce: u64,
+        to_nonce: u64,
+    ) -> Result<Vec<(u64, Option<TransactionStatus>)>, RepositoryError> {
+        if from_nonce >= to_nonce {
+            return Ok(vec![]);
         }
+
+        let nonces: Vec<u64> = (from_nonce..to_nonce).collect();
+        let nonce_keys: Vec<String> = nonces
+            .iter()
+            .map(|n| self.relayer_nonce_key(relayer_id, *n))
+            .collect();
+
+        // Phase 1: MGET nonce keys → tx_ids (single round trip)
+        // Uses primary to avoid replica lag fabricating false gaps.
+        let mut conn = self
+            .get_connection(self.connections.primary(), "get_nonce_occupancy")
+            .await?;
+        let tx_ids: Vec<Option<String>> = redis::cmd("MGET")
+            .arg(&nonce_keys)
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| self.map_redis_error(e, "get_nonce_occupancy:mget_nonces"))?;
+
+        // Build tx data keys for non-None slots. We know the relayer_id so we
+        // skip the reverse lookup and go straight to the data key.
+        let mut tx_key_entries: Vec<(usize, String)> = Vec::new();
+        for (i, tx_id) in tx_ids.iter().enumerate() {
+            if let Some(id) = tx_id {
+                tx_key_entries.push((i, self.tx_key(relayer_id, id)));
+            }
+        }
+
+        // Phase 2: MGET tx data keys → JSON blobs (single round trip)
+        let tx_statuses: Vec<Option<TransactionStatus>> = if tx_key_entries.is_empty() {
+            vec![]
+        } else {
+            let data_keys: Vec<&str> = tx_key_entries.iter().map(|(_, k)| k.as_str()).collect();
+            let raw_values: Vec<Option<String>> = redis::cmd("MGET")
+                .arg(&data_keys)
+                .query_async(&mut conn)
+                .await
+                .map_err(|e| self.map_redis_error(e, "get_nonce_occupancy:mget_txs"))?;
+
+            raw_values
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    v.and_then(|json| {
+                        match serde_json::from_str::<TransactionRepoModel>(&json) {
+                            Ok(tx) => Some(tx.status),
+                            Err(e) => {
+                                let nonce = tx_key_entries.get(i).map(|(idx, _)| nonces[*idx]);
+                                warn!(
+                                    relayer_id = %relayer_id,
+                                    nonce = ?nonce,
+                                    error = %e,
+                                    "get_nonce_occupancy: failed to deserialize transaction, treating as empty"
+                                );
+                                None
+                            }
+                        }
+                    })
+                })
+                .collect()
+        };
+
+        // Assemble results
+        let mut results: Vec<(u64, Option<TransactionStatus>)> =
+            nonces.iter().map(|n| (*n, None)).collect();
+
+        for (idx, (original_idx, _)) in tx_key_entries.iter().enumerate() {
+            if let Some(status) = tx_statuses.get(idx).and_then(|s| s.clone()) {
+                results[*original_idx].1 = Some(status);
+            }
+        }
+
+        Ok(results)
     }
 
     async fn update_status(
@@ -1611,144 +2422,63 @@ impl TransactionRepository for RedisTransactionRepository {
         tx_id: String,
         update: TransactionUpdateRequest,
     ) -> Result<TransactionRepoModel, RepositoryError> {
-        // Serialize only the non-None fields as a JSON patch.
-        let patch_json = serde_json::to_string(&update).map_err(|e| {
-            RepositoryError::InvalidData(format!("Failed to serialize update patch: {e}"))
-        })?;
+        self.apply_patch(tx_id, update, None).await
+    }
 
-        // If the update sets a final status, compute delete_at in Rust (depends on server config)
-        // and include it in the patch so the Lua script applies it atomically.
-        let delete_at_value = if let Some(ref status) = update.status {
-            if FINAL_TRANSACTION_STATUSES.contains(status) {
-                let expiration_hours = ServerConfig::get_transaction_expiration_hours();
-                let seconds = (expiration_hours * 3600.0) as i64;
-                let delete_time = Utc::now() + chrono::Duration::seconds(seconds);
-                Some(delete_time.to_rfc3339())
-            } else {
-                None
+    async fn partial_update_if_version(
+        &self,
+        tx_id: String,
+        expected_version: u64,
+        update: TransactionUpdateRequest,
+    ) -> Result<TransactionRepoModel, RepositoryError> {
+        self.apply_patch(tx_id, update, Some(expected_version))
+            .await
+    }
+
+    async fn reconcile_stale_status_indexes(
+        &self,
+        relayer_id: &str,
+    ) -> Result<usize, RepositoryError> {
+        let cutoff_ms =
+            (Utc::now() - chrono::Duration::seconds(STALE_INDEX_MIN_AGE_SECS)).timestamp_millis();
+        let mut total_repaired = 0usize;
+        let mut per_status_counts = Vec::new();
+
+        // Non-final indexes: promote finalized ghosts into their final index so
+        // the following cleanup run reaps them; purge entries whose body is gone.
+        for status in NON_FINAL_STATUS_INDEXES {
+            let repaired = self
+                .reconcile_status_index(relayer_id, status, cutoff_ms, ReconcileMode::Promote)
+                .await?;
+            if repaired > 0 {
+                per_status_counts.push((status.to_string(), repaired));
+                total_repaired += repaired;
             }
-        } else {
-            None
-        };
-        let delete_at_arg = delete_at_value.as_deref().unwrap_or("");
-
-        let (lookup_key, key_prefix, key_suffix) = self.tx_key_parts(&tx_id);
-
-        // Lua script: atomically applies a JSON patch to the stored transaction.
-        // Guards: rejects status changes on already-finalized transactions.
-        // Returns a two-element array {old_json, new_json} so Rust has the full
-        // pre-update state for index cleanup and metrics.
-        // Returns false if tx not found.
-        let patch_script = Script::new(
-            r#"
-            local relayer_id = redis.call('GET', KEYS[1])
-            if not relayer_id then return false end
-
-            local tx_key = ARGV[1] .. relayer_id .. ARGV[2]
-            local current = redis.call('GET', tx_key)
-            if not current then return false end
-
-            local tx = cjson.decode(current)
-            local patch = cjson.decode(ARGV[3])
-
-            -- Guard: reject status changes on finalized transactions.
-            -- A stale worker must not resurrect a tx that another worker
-            -- already moved to a terminal state.
-            local final_states = {confirmed=true, failed=true, expired=true, canceled=true}
-            if final_states[tx["status"]] and patch["status"] then
-                return {current, current}
-            end
-
-            local old_snapshot = current
-
-            -- lua-cjson cannot distinguish empty Lua tables from empty
-            -- arrays, so a decode/encode round-trip turns [] into {}.
-            -- Record which keys held [] in the stored doc and the patch
-            -- so we can restore them after cjson.encode.
-            -- NOTE: this relies on each array-typed field having a unique key
-            -- name across the entire JSON document (including nested objects).
-            -- If the model ever introduces duplicate key names at different
-            -- nesting levels (e.g. metadata.hashes), the gsub below could
-            -- restore the wrong occurrence.
-            local empty_arrs = {}
-            for k in string.gmatch(current, '"([^"]+)"%s*:%s*%[%s*%]') do
-                empty_arrs[k] = true
-            end
-            for k in string.gmatch(ARGV[3], '"([^"]+)"%s*:%s*%[%s*%]') do
-                empty_arrs[k] = true
-            end
-
-            for k, v in pairs(patch) do
-                tx[k] = v
-            end
-
-            -- Apply delete_at if transitioning to a final state and not already set
-            if ARGV[4] ~= '' and (not tx["delete_at"] or tx["delete_at"] == cjson.null) then
-                tx["delete_at"] = ARGV[4]
-            end
-
-            local updated = cjson.encode(tx)
-
-            -- Restore empty arrays that cjson.encode converted to {}
-            for k, _ in pairs(empty_arrs) do
-                updated = string.gsub(
-                    updated, '"'..k..'"%s*:%s*{}', '"'..k..'":[]', 1
-                )
-            end
-
-            redis.call('SET', tx_key, updated)
-            return {old_snapshot, updated}
-            "#,
-        );
-
-        let result: Option<Vec<String>> = self
-            .run_script_with_retry_vec(
-                &patch_script,
-                &lookup_key,
-                &key_prefix,
-                &key_suffix,
-                &[&patch_json, delete_at_arg],
-                "partial_update",
-            )
-            .await?;
-
-        let parts = result.ok_or_else(|| {
-            RepositoryError::NotFound(format!("Transaction with ID {tx_id} not found"))
-        })?;
-
-        if parts.len() != 2 {
-            return Err(RepositoryError::UnexpectedError(format!(
-                "partial_update script returned {} elements, expected 2",
-                parts.len()
-            )));
         }
 
-        let old_json = &parts[0];
-        let new_json = &parts[1];
+        // Final indexes: purge body-less orphans. These are dangles left when a
+        // body was deleted (crash or partial delete) but its final-index entry
+        // survived — nothing else ever reaps them.
+        for status in FINAL_TRANSACTION_STATUSES {
+            let repaired = self
+                .reconcile_status_index(relayer_id, status, cutoff_ms, ReconcileMode::PurgeOrphans)
+                .await?;
+            if repaired > 0 {
+                per_status_counts.push((status.to_string(), repaired));
+                total_repaired += repaired;
+            }
+        }
 
-        let original_tx =
-            self.deserialize_entity::<TransactionRepoModel>(old_json, &tx_id, "transaction")?;
-        let updated_tx =
-            self.deserialize_entity::<TransactionRepoModel>(new_json, &tx_id, "transaction")?;
-
-        // Update indexes using the full pre-update state (status, network_data, nonce, etc.)
-        self.update_indexes(&updated_tx, Some(&original_tx)).await?;
-
-        debug!(tx_id = %tx_id, "successfully updated transaction via patch");
-
-        // Track metrics only when the persisted status actually changed.
-        // The Lua script may silently reject a status patch on already-final
-        // transactions, so we compare the deserialized before/after states.
-        if original_tx.status != updated_tx.status {
-            self.track_status_change_metrics(
-                &original_tx,
-                &updated_tx,
-                &original_tx.status,
-                &updated_tx.status,
+        if total_repaired > 0 {
+            info!(
+                relayer_id = %relayer_id,
+                repaired_count = total_repaired,
+                per_status_counts = ?per_status_counts,
+                "reconciled stale transaction status indexes"
             );
         }
 
-        Ok(updated_tx)
+        Ok(total_repaired)
     }
 
     async fn update_network_data(
@@ -2121,12 +2851,108 @@ impl TransactionRepository for RedisTransactionRepository {
             }
         }
     }
+
+    async fn reserve_idempotency_key(
+        &self,
+        relayer_id: &str,
+        key: &str,
+        record: &IdempotencyRecord,
+        ttl_seconds: u64,
+    ) -> Result<bool, RepositoryError> {
+        let value = serde_json::to_string(record).map_err(|e| {
+            RepositoryError::InvalidData(format!("Failed to serialize idempotency record: {e}"))
+        })?;
+
+        let redis_key = self.relayer_idempotency_key(relayer_id, key);
+        let mut conn = self
+            .get_connection(self.connections.primary(), "reserve_idempotency_key")
+            .await?;
+
+        // Single atomic check-and-set: only set the key if it does not exist.
+        let result: Option<String> = redis::cmd("SET")
+            .arg(&redis_key)
+            .arg(&value)
+            .arg("NX")
+            .arg("EX")
+            .arg(ttl_seconds)
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| self.map_redis_error(e, "reserve_idempotency_key"))?;
+
+        Ok(result.is_some())
+    }
+
+    async fn get_idempotency_record(
+        &self,
+        relayer_id: &str,
+        key: &str,
+    ) -> Result<Option<IdempotencyRecord>, RepositoryError> {
+        let redis_key = self.relayer_idempotency_key(relayer_id, key);
+        let mut conn = self
+            .get_connection(self.connections.primary(), "get_idempotency_record")
+            .await?;
+
+        let value: Option<String> = conn
+            .get(&redis_key)
+            .await
+            .map_err(|e| self.map_redis_error(e, "get_idempotency_record"))?;
+
+        match value {
+            Some(json) => Ok(Some(self.deserialize_entity::<IdempotencyRecord>(
+                &json,
+                &redis_key,
+                "IdempotencyRecord",
+            )?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn release_idempotency_key_if_unused(
+        &self,
+        relayer_id: &str,
+        key: &str,
+        tx_id: &str,
+    ) -> Result<bool, RepositoryError> {
+        let redis_key = self.relayer_idempotency_key(relayer_id, key);
+        let reverse_key = self.tx_to_relayer_key(tx_id);
+        let mut conn = self
+            .get_connection(
+                self.connections.primary(),
+                "release_idempotency_key_if_unused",
+            )
+            .await?;
+
+        // Atomic on the primary: delete the key only when it still holds this
+        // request's reservation and the transaction was never stored. `create`
+        // writes the reverse lookup key with the record.
+        let script = Script::new(
+            r#"
+            local current = redis.call('GET', KEYS[1])
+            if not current then return 0 end
+            if cjson.decode(current).tx_id ~= ARGV[1] then return 0 end
+            if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+            return redis.call('DEL', KEYS[1])
+            "#,
+        );
+        let deleted: i64 = script
+            .key(&redis_key)
+            .key(&reverse_key)
+            .arg(tx_id)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(|e| self.map_redis_error(e, "release_idempotency_key_if_unused"))?;
+
+        Ok(deleted == 1)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{evm::Speed, EvmTransactionData, NetworkType};
+    use crate::models::{
+        evm::Speed, EvmTransactionData, MemoSpec, NetworkType, StellarTransactionData,
+        TransactionInput,
+    };
     use alloy::primitives::U256;
     use deadpool_redis::{Config, Runtime};
     use lazy_static::lazy_static;
@@ -2144,6 +2970,7 @@ mod tests {
     // Helper function to create test transactions
     fn create_test_transaction(id: &str) -> TransactionRepoModel {
         TransactionRepoModel {
+            version: 0,
             id: id.to_string(),
             relayer_id: "relayer-1".to_string(),
             status: TransactionStatus::Pending,
@@ -2181,6 +3008,35 @@ mod tests {
     fn create_test_transaction_with_relayer(id: &str, relayer_id: &str) -> TransactionRepoModel {
         let mut tx = create_test_transaction(id);
         tx.relayer_id = relayer_id.to_string();
+        tx
+    }
+
+    fn create_stellar_test_transaction(
+        id: &str,
+        relayer_id: &str,
+        sequence_number: i64,
+        max_fee: i64,
+        memo_id: u64,
+    ) -> TransactionRepoModel {
+        let mut tx = create_test_transaction_with_relayer(id, relayer_id);
+        tx.network_type = NetworkType::Stellar;
+        tx.network_data = NetworkTransactionData::Stellar(StellarTransactionData {
+            source_account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_string(),
+            fee: Some(100),
+            sequence_number: Some(sequence_number),
+            memo: Some(MemoSpec::Id { value: memo_id }),
+            valid_until: None,
+            network_passphrase: "Test SDF Network ; September 2015".to_string(),
+            signatures: vec![],
+            hash: None,
+            simulation_transaction_data: None,
+            transaction_input: TransactionInput::SignedXdr {
+                xdr: "AAAA".to_string(),
+                max_fee,
+            },
+            signed_envelope_xdr: None,
+            transaction_result_xdr: None,
+        });
         tx
     }
 
@@ -2229,6 +3085,70 @@ mod tests {
 
         RedisTransactionRepository::new(connections, key_prefix)
             .expect("Failed to create RedisTransactionRepository")
+    }
+
+    fn old_status_score() -> f64 {
+        (Utc::now() - chrono::Duration::hours(2)).timestamp_millis() as f64
+    }
+
+    async fn zadd_status_member(
+        repo: &RedisTransactionRepository,
+        relayer_id: &str,
+        status: &TransactionStatus,
+        tx_id: &str,
+        score: f64,
+    ) {
+        let key = repo.relayer_status_sorted_key(relayer_id, status);
+        let mut conn = repo
+            .get_connection(repo.connections.primary(), "test_zadd_status_member")
+            .await
+            .unwrap();
+        redis::cmd("ZADD")
+            .arg(&key)
+            .arg(score)
+            .arg(tx_id)
+            .query_async::<()>(&mut conn)
+            .await
+            .unwrap();
+    }
+
+    async fn zrem_status_member(
+        repo: &RedisTransactionRepository,
+        relayer_id: &str,
+        status: &TransactionStatus,
+        tx_id: &str,
+    ) {
+        let key = repo.relayer_status_sorted_key(relayer_id, status);
+        let mut conn = repo
+            .get_connection(repo.connections.primary(), "test_zrem_status_member")
+            .await
+            .unwrap();
+        redis::cmd("ZREM")
+            .arg(&key)
+            .arg(tx_id)
+            .query_async::<()>(&mut conn)
+            .await
+            .unwrap();
+    }
+
+    async fn status_member_exists(
+        repo: &RedisTransactionRepository,
+        relayer_id: &str,
+        status: &TransactionStatus,
+        tx_id: &str,
+    ) -> bool {
+        let key = repo.relayer_status_sorted_key(relayer_id, status);
+        let mut conn = repo
+            .get_connection(repo.connections.primary(), "test_status_member_exists")
+            .await
+            .unwrap();
+        let score: Option<f64> = redis::cmd("ZSCORE")
+            .arg(&key)
+            .arg(tx_id)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        score.is_some()
     }
 
     #[tokio::test]
@@ -2874,6 +3794,60 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "Requires active Redis instance"]
+    async fn test_get_nonce_occupancy_mixed_slots() {
+        let repo = setup_test_repo().await;
+        let relayer_id = Uuid::new_v4().to_string();
+
+        // nonce 10 → Pending (default), nonce 11 → Failed, nonce 12 → empty
+        let tx1 = create_test_transaction_with_nonce(&Uuid::new_v4().to_string(), 10, &relayer_id);
+        repo.create(tx1).await.unwrap();
+
+        let mut tx2 =
+            create_test_transaction_with_nonce(&Uuid::new_v4().to_string(), 11, &relayer_id);
+        tx2.status = TransactionStatus::Failed;
+        repo.create(tx2).await.unwrap();
+
+        let result = repo.get_nonce_occupancy(&relayer_id, 10, 13).await.unwrap();
+
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0], (10, Some(TransactionStatus::Pending)));
+        assert_eq!(result[1], (11, Some(TransactionStatus::Failed)));
+        assert_eq!(result[2], (12, None));
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_get_nonce_occupancy_empty_range() {
+        let repo = setup_test_repo().await;
+
+        let result = repo.get_nonce_occupancy("any-relayer", 5, 5).await.unwrap();
+        assert!(result.is_empty());
+
+        let result = repo
+            .get_nonce_occupancy("any-relayer", 10, 5)
+            .await
+            .unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_get_nonce_occupancy_all_empty() {
+        let repo = setup_test_repo().await;
+        let relayer_id = Uuid::new_v4().to_string();
+
+        // No transactions created — all slots should be None
+        let result = repo
+            .get_nonce_occupancy(&relayer_id, 100, 103)
+            .await
+            .unwrap();
+
+        assert_eq!(result.len(), 3);
+        assert!(result.iter().all(|(_, status)| status.is_none()));
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
     async fn test_update_status() {
         let repo = setup_test_repo().await;
         let random_id = Uuid::new_v4().to_string();
@@ -2920,6 +3894,402 @@ mod tests {
             updated.sent_at,
             Some("2025-01-27T16:00:00.000000+00:00".to_string())
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_partial_update_confirmed_updates_status_indexes() {
+        let repo = setup_test_repo().await;
+        let tx_id = Uuid::new_v4().to_string();
+        let relayer_id = Uuid::new_v4().to_string();
+        let mut tx =
+            create_test_transaction_with_status(&tx_id, &relayer_id, TransactionStatus::Submitted);
+        tx.confirmed_at = None;
+
+        repo.create(tx).await.unwrap();
+
+        let update = TransactionUpdateRequest {
+            status: Some(TransactionStatus::Confirmed),
+            confirmed_at: Some("2025-01-27T16:00:00.000000+00:00".to_string()),
+            ..Default::default()
+        };
+
+        repo.partial_update(tx_id.clone(), update).await.unwrap();
+
+        assert!(
+            !status_member_exists(&repo, &relayer_id, &TransactionStatus::Submitted, &tx_id).await
+        );
+        assert!(
+            status_member_exists(&repo, &relayer_id, &TransactionStatus::Confirmed, &tx_id).await
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_partial_update_finalization_purges_stale_nonfinal_indexes() {
+        let repo = setup_test_repo().await;
+        let tx_id = Uuid::new_v4().to_string();
+        let relayer_id = Uuid::new_v4().to_string();
+        let mut tx =
+            create_test_transaction_with_status(&tx_id, &relayer_id, TransactionStatus::Submitted);
+        tx.confirmed_at = None;
+
+        repo.create(tx).await.unwrap();
+        zadd_status_member(
+            &repo,
+            &relayer_id,
+            &TransactionStatus::Sent,
+            &tx_id,
+            old_status_score(),
+        )
+        .await;
+
+        let update = TransactionUpdateRequest {
+            status: Some(TransactionStatus::Confirmed),
+            confirmed_at: Some("2025-01-27T16:00:00.000000+00:00".to_string()),
+            ..Default::default()
+        };
+
+        repo.partial_update(tx_id.clone(), update).await.unwrap();
+
+        for status in NON_FINAL_STATUS_INDEXES {
+            assert!(
+                !status_member_exists(&repo, &relayer_id, status, &tx_id).await,
+                "transaction should not remain in {status:?}"
+            );
+        }
+        assert!(
+            status_member_exists(&repo, &relayer_id, &TransactionStatus::Confirmed, &tx_id).await
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_reconcile_stale_status_indexes_heals_final_status_ghost() {
+        let repo = setup_test_repo().await;
+        let tx_id = Uuid::new_v4().to_string();
+        let relayer_id = Uuid::new_v4().to_string();
+        let tx =
+            create_test_transaction_with_status(&tx_id, &relayer_id, TransactionStatus::Submitted);
+
+        repo.create(tx).await.unwrap();
+        let update = TransactionUpdateRequest {
+            status: Some(TransactionStatus::Confirmed),
+            confirmed_at: Some("2025-01-27T16:00:00.000000+00:00".to_string()),
+            ..Default::default()
+        };
+        repo.partial_update(tx_id.clone(), update).await.unwrap();
+
+        zadd_status_member(
+            &repo,
+            &relayer_id,
+            &TransactionStatus::Submitted,
+            &tx_id,
+            old_status_score(),
+        )
+        .await;
+        zrem_status_member(&repo, &relayer_id, &TransactionStatus::Confirmed, &tx_id).await;
+
+        let repaired = repo
+            .reconcile_stale_status_indexes(&relayer_id)
+            .await
+            .unwrap();
+
+        assert_eq!(repaired, 1);
+        assert!(
+            !status_member_exists(&repo, &relayer_id, &TransactionStatus::Submitted, &tx_id).await
+        );
+        assert!(
+            status_member_exists(&repo, &relayer_id, &TransactionStatus::Confirmed, &tx_id).await
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_reconcile_stale_status_indexes_removes_dangling_entry() {
+        let repo = setup_test_repo().await;
+        let tx_id = Uuid::new_v4().to_string();
+        let relayer_id = Uuid::new_v4().to_string();
+
+        zadd_status_member(
+            &repo,
+            &relayer_id,
+            &TransactionStatus::Sent,
+            &tx_id,
+            old_status_score(),
+        )
+        .await;
+
+        let repaired = repo
+            .reconcile_stale_status_indexes(&relayer_id)
+            .await
+            .unwrap();
+
+        assert_eq!(repaired, 1);
+        assert!(!status_member_exists(&repo, &relayer_id, &TransactionStatus::Sent, &tx_id).await);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_reconcile_stale_status_indexes_skips_young_entry() {
+        let repo = setup_test_repo().await;
+        let tx_id = Uuid::new_v4().to_string();
+        let relayer_id = Uuid::new_v4().to_string();
+
+        zadd_status_member(
+            &repo,
+            &relayer_id,
+            &TransactionStatus::Submitted,
+            &tx_id,
+            Utc::now().timestamp_millis() as f64,
+        )
+        .await;
+
+        let repaired = repo
+            .reconcile_stale_status_indexes(&relayer_id)
+            .await
+            .unwrap();
+
+        assert_eq!(repaired, 0);
+        assert!(
+            status_member_exists(&repo, &relayer_id, &TransactionStatus::Submitted, &tx_id).await
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_reconcile_stale_status_indexes_skips_legit_inflight_entry() {
+        let repo = setup_test_repo().await;
+        let tx_id = Uuid::new_v4().to_string();
+        let relayer_id = Uuid::new_v4().to_string();
+        let tx =
+            create_test_transaction_with_status(&tx_id, &relayer_id, TransactionStatus::Submitted);
+
+        repo.create(tx).await.unwrap();
+
+        let repaired = repo
+            .reconcile_stale_status_indexes(&relayer_id)
+            .await
+            .unwrap();
+
+        assert_eq!(repaired, 0);
+        assert!(
+            status_member_exists(&repo, &relayer_id, &TransactionStatus::Submitted, &tx_id).await
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_reconcile_removes_final_index_orphan_with_missing_body() {
+        let repo = setup_test_repo().await;
+        let tx_id = Uuid::new_v4().to_string();
+        let relayer_id = Uuid::new_v4().to_string();
+
+        // A body-less dangle in a final index: the body was deleted but its
+        // Confirmed entry survived. Nothing but this sweep reaps it.
+        zadd_status_member(
+            &repo,
+            &relayer_id,
+            &TransactionStatus::Confirmed,
+            &tx_id,
+            old_status_score(),
+        )
+        .await;
+
+        let repaired = repo
+            .reconcile_stale_status_indexes(&relayer_id)
+            .await
+            .unwrap();
+
+        assert_eq!(repaired, 1);
+        assert!(
+            !status_member_exists(&repo, &relayer_id, &TransactionStatus::Confirmed, &tx_id).await
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_reconcile_keeps_live_final_index_entry() {
+        let repo = setup_test_repo().await;
+        let tx_id = Uuid::new_v4().to_string();
+        let relayer_id = Uuid::new_v4().to_string();
+        let tx =
+            create_test_transaction_with_status(&tx_id, &relayer_id, TransactionStatus::Submitted);
+
+        repo.create(tx).await.unwrap();
+        // Finalize with an old confirmed_at so the Confirmed entry falls within
+        // the reconcile scan window but keeps a present, matching body.
+        let update = TransactionUpdateRequest {
+            status: Some(TransactionStatus::Confirmed),
+            confirmed_at: Some("2025-01-27T16:00:00.000000+00:00".to_string()),
+            ..Default::default()
+        };
+        repo.partial_update(tx_id.clone(), update).await.unwrap();
+
+        let repaired = repo
+            .reconcile_stale_status_indexes(&relayer_id)
+            .await
+            .unwrap();
+
+        assert_eq!(repaired, 0);
+        assert!(
+            status_member_exists(&repo, &relayer_id, &TransactionStatus::Confirmed, &tx_id).await
+        );
+        let body = repo.get_by_id(tx_id.clone()).await.unwrap();
+        assert_eq!(body.status, TransactionStatus::Confirmed);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_reconcile_respects_cutoff_for_final_orphan() {
+        let repo = setup_test_repo().await;
+        let tx_id = Uuid::new_v4().to_string();
+        let relayer_id = Uuid::new_v4().to_string();
+
+        // Body-less, but scored just now: below the 1h staleness floor, so the
+        // sweep must leave it (a freshly-finalized tx whose body write is racing).
+        zadd_status_member(
+            &repo,
+            &relayer_id,
+            &TransactionStatus::Confirmed,
+            &tx_id,
+            Utc::now().timestamp_millis() as f64,
+        )
+        .await;
+
+        let repaired = repo
+            .reconcile_stale_status_indexes(&relayer_id)
+            .await
+            .unwrap();
+
+        assert_eq!(repaired, 0);
+        assert!(
+            status_member_exists(&repo, &relayer_id, &TransactionStatus::Confirmed, &tx_id).await
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_reconcile_final_index_never_zadds() {
+        let repo = setup_test_repo().await;
+        let tx_id = Uuid::new_v4().to_string();
+        let relayer_id = Uuid::new_v4().to_string();
+
+        zadd_status_member(
+            &repo,
+            &relayer_id,
+            &TransactionStatus::Confirmed,
+            &tx_id,
+            old_status_score(),
+        )
+        .await;
+
+        let repaired = repo
+            .reconcile_stale_status_indexes(&relayer_id)
+            .await
+            .unwrap();
+
+        assert_eq!(repaired, 1);
+        // A final-index orphan is purged, never promoted: the id must not appear
+        // in any other status index afterwards.
+        for status in ALL_TRANSACTION_STATUSES {
+            assert!(
+                !status_member_exists(&repo, &relayer_id, status, &tx_id).await,
+                "orphan should not have been re-added to {status:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_reconcile_leaves_present_mismatched_final_body() {
+        let repo = setup_test_repo().await;
+        let tx_id = Uuid::new_v4().to_string();
+        let relayer_id = Uuid::new_v4().to_string();
+        let tx =
+            create_test_transaction_with_status(&tx_id, &relayer_id, TransactionStatus::Submitted);
+
+        repo.create(tx).await.unwrap();
+        let update = TransactionUpdateRequest {
+            status: Some(TransactionStatus::Failed),
+            ..Default::default()
+        };
+        repo.partial_update(tx_id.clone(), update).await.unwrap();
+
+        // Fabricate a stale entry in a *different* final index than the body's
+        // status. The sweep leaves present bodies alone; this self-heals when
+        // the tx is deleted at cleanup (remove_all_indexes clears every index).
+        zadd_status_member(
+            &repo,
+            &relayer_id,
+            &TransactionStatus::Confirmed,
+            &tx_id,
+            old_status_score(),
+        )
+        .await;
+
+        let repaired = repo
+            .reconcile_stale_status_indexes(&relayer_id)
+            .await
+            .unwrap();
+
+        assert_eq!(repaired, 0);
+        assert!(
+            status_member_exists(&repo, &relayer_id, &TransactionStatus::Confirmed, &tx_id).await
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_partial_update_preserves_large_stellar_i64_fields() {
+        // End-to-end regression against a real Redis: large i64/u64 fields
+        // (sequence_number, SignedXdr.max_fee, and the memo Id) must survive the
+        // partial_update Lua `cjson` decode->encode round-trip. Before the
+        // string-serde fix, cjson re-emitted these as floats (e.g.
+        // 643918676885760.0) and the read-back failed with "invalid type:
+        // floating point, expected i64".
+        let repo = setup_test_repo().await;
+        let relayer_id = Uuid::new_v4().to_string();
+        let tx_id = Uuid::new_v4().to_string();
+        // All values exceed 2^32 so they exercise the large-integer path that
+        // the pre-fix code corrupted.
+        let seq = 643918676885760_i64;
+        let max_fee = 549755813888_i64;
+        let memo_id = 1099511627776_u64;
+
+        let tx = create_stellar_test_transaction(&tx_id, &relayer_id, seq, max_fee, memo_id);
+        repo.create(tx).await.unwrap();
+
+        let update = TransactionUpdateRequest {
+            status: Some(TransactionStatus::Sent),
+            sent_at: Some("2025-01-27T16:00:00.000000+00:00".to_string()),
+            ..Default::default()
+        };
+
+        // The Lua script returns the re-encoded JSON; this deserialization is
+        // exactly where the float corruption used to blow up.
+        let updated = repo.partial_update(tx_id.clone(), update).await.unwrap();
+        assert_large_stellar_fields(&updated, seq, max_fee, memo_id);
+
+        // Re-read from Redis to confirm what was actually persisted, not just
+        // the script's return value.
+        let reloaded = repo.get_by_id(tx_id).await.unwrap();
+        assert_large_stellar_fields(&reloaded, seq, max_fee, memo_id);
+    }
+
+    fn assert_large_stellar_fields(
+        tx: &TransactionRepoModel,
+        seq: i64,
+        max_fee: i64,
+        memo_id: u64,
+    ) {
+        let stellar = tx.network_data.get_stellar_transaction_data().unwrap();
+        assert_eq!(stellar.sequence_number, Some(seq));
+        assert_eq!(stellar.memo, Some(MemoSpec::Id { value: memo_id }));
+        match stellar.transaction_input {
+            TransactionInput::SignedXdr { max_fee: mf, .. } => assert_eq!(mf, max_fee),
+            other => panic!("expected SignedXdr, got {other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -3745,6 +5115,10 @@ mod tests {
             total_failures: 10,
             insufficient_fee_retries: 0,
             try_again_later_retries: 0,
+            nonce_too_high_retries: 0,
+            nonce_used_seen_at_block: None,
+            nonce_used_seen_at: None,
+            accepted_sends: 0,
         });
         repo.create(tx).await.unwrap();
 
@@ -3769,6 +5143,123 @@ mod tests {
             .await;
 
         assert!(matches!(result, Err(RepositoryError::NotFound(_))));
+    }
+
+    // ── metadata patches keep breaker counters ──────────────────────
+
+    fn breaker_meta(consecutive: u32, total: u32) -> crate::models::TransactionMetadata {
+        crate::models::TransactionMetadata {
+            consecutive_failures: consecutive,
+            total_failures: total,
+            ..Default::default()
+        }
+    }
+
+    /// A reset lands between a sender's snapshot and its metadata patch: the
+    /// patch must not restore the old consecutive count.
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_metadata_patch_keeps_reset_counter() {
+        let _lock = ENV_MUTEX.lock().await;
+        let repo = setup_test_repo().await;
+        let relayer_id = Uuid::new_v4().to_string();
+        let tx_id = Uuid::new_v4().to_string();
+        let mut tx =
+            create_test_transaction_with_status(&tx_id, &relayer_id, TransactionStatus::Submitted);
+        tx.metadata = Some(breaker_meta(24, 40));
+        repo.create(tx).await.unwrap();
+        let snapshot = repo.get_by_id(tx_id.clone()).await.unwrap();
+
+        repo.reset_status_check_consecutive_failures(tx_id.clone())
+            .await
+            .unwrap();
+
+        let mut meta = snapshot.metadata.clone().unwrap();
+        meta.nonce_too_high_retries = 3;
+        let updated = repo
+            .partial_update_if_version(
+                tx_id.clone(),
+                snapshot.version,
+                TransactionUpdateRequest {
+                    metadata: Some(meta),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        for stored in [updated, repo.get_by_id(tx_id).await.unwrap()] {
+            let meta = stored.metadata.unwrap();
+            assert_eq!(meta.consecutive_failures, 0);
+            assert_eq!(meta.total_failures, 40);
+            assert_eq!(meta.nonce_too_high_retries, 3);
+        }
+    }
+
+    /// An increment between snapshot and patch survives the patch.
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_metadata_patch_keeps_incremented_counters() {
+        let _lock = ENV_MUTEX.lock().await;
+        let repo = setup_test_repo().await;
+        let relayer_id = Uuid::new_v4().to_string();
+        let tx_id = Uuid::new_v4().to_string();
+        let mut tx =
+            create_test_transaction_with_status(&tx_id, &relayer_id, TransactionStatus::Submitted);
+        tx.metadata = Some(breaker_meta(24, 40));
+        repo.create(tx).await.unwrap();
+        let snapshot = repo.get_by_id(tx_id.clone()).await.unwrap();
+
+        repo.increment_status_check_failures(tx_id.clone())
+            .await
+            .unwrap();
+
+        repo.partial_update_if_version(
+            tx_id.clone(),
+            snapshot.version,
+            TransactionUpdateRequest {
+                metadata: snapshot.metadata.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let meta = repo.get_by_id(tx_id).await.unwrap().metadata.unwrap();
+        assert_eq!(meta.consecutive_failures, 25);
+        assert_eq!(meta.total_failures, 41);
+    }
+
+    /// A record with no stored metadata keeps zero counters whatever the
+    /// patch carries.
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_metadata_patch_on_record_without_metadata() {
+        let _lock = ENV_MUTEX.lock().await;
+        let repo = setup_test_repo().await;
+        let relayer_id = Uuid::new_v4().to_string();
+        let tx_id = Uuid::new_v4().to_string();
+        let mut tx =
+            create_test_transaction_with_status(&tx_id, &relayer_id, TransactionStatus::Submitted);
+        tx.metadata = None;
+        repo.create(tx).await.unwrap();
+
+        let mut meta = breaker_meta(7, 9);
+        meta.nonce_too_high_retries = 2;
+        repo.partial_update(
+            tx_id.clone(),
+            TransactionUpdateRequest {
+                metadata: Some(meta),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let meta = repo.get_by_id(tx_id).await.unwrap().metadata.unwrap();
+        assert_eq!(meta.consecutive_failures, 0);
+        assert_eq!(meta.total_failures, 0);
+        assert_eq!(meta.nonce_too_high_retries, 2);
     }
 
     // ── record_stellar_insufficient_fee_retry ───────────────────────
@@ -4096,5 +5587,446 @@ mod tests {
             "try_again_later_retries must survive insufficient_fee_retry"
         );
         assert_eq!(meta.insufficient_fee_retries, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_get_transaction_on_primary() {
+        let repo = setup_test_repo().await;
+        let random_id = Uuid::new_v4().to_string();
+        let tx = create_test_transaction(&random_id);
+
+        repo.create(tx.clone()).await.unwrap();
+        let stored = repo
+            .get_by_id_on_primary(random_id.to_string())
+            .await
+            .unwrap();
+
+        assert_eq!(stored.id, tx.id);
+        assert_eq!(stored.relayer_id, tx.relayer_id);
+    }
+
+    fn test_idempotency_record(fingerprint: &str, tx_id: &str) -> IdempotencyRecord {
+        IdempotencyRecord {
+            fingerprint: fingerprint.to_string(),
+            tx_id: tx_id.to_string(),
+            created_at: Utc::now().to_rfc3339(),
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_reserve_idempotency_key_returns_true_then_false() {
+        let repo = setup_test_repo().await;
+        let relayer_id = Uuid::new_v4().to_string();
+        let key = Uuid::new_v4().to_string();
+        let record = test_idempotency_record("fp-1", "tx-1");
+
+        assert!(repo
+            .reserve_idempotency_key(&relayer_id, &key, &record, 3600)
+            .await
+            .unwrap());
+        assert!(!repo
+            .reserve_idempotency_key(&relayer_id, &key, &record, 3600)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_get_idempotency_record_returns_record() {
+        let repo = setup_test_repo().await;
+        let relayer_id = Uuid::new_v4().to_string();
+        let key = Uuid::new_v4().to_string();
+        let record = test_idempotency_record("fp-1", "tx-1");
+
+        repo.reserve_idempotency_key(&relayer_id, &key, &record, 3600)
+            .await
+            .unwrap();
+
+        let stored = repo
+            .get_idempotency_record(&relayer_id, &key)
+            .await
+            .unwrap()
+            .expect("record should exist");
+        assert_eq!(stored, record);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_release_idempotency_key_if_unused_deletes_when_tx_absent() {
+        let repo = setup_test_repo().await;
+        let relayer_id = Uuid::new_v4().to_string();
+        let key = Uuid::new_v4().to_string();
+        let tx_id = Uuid::new_v4().to_string();
+
+        repo.reserve_idempotency_key(
+            &relayer_id,
+            &key,
+            &test_idempotency_record("fp-1", &tx_id),
+            3600,
+        )
+        .await
+        .unwrap();
+
+        assert!(repo
+            .release_idempotency_key_if_unused(&relayer_id, &key, &tx_id)
+            .await
+            .unwrap());
+        assert!(repo
+            .get_idempotency_record(&relayer_id, &key)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_release_idempotency_key_if_unused_keeps_other_reservation() {
+        let repo = setup_test_repo().await;
+        let relayer_id = Uuid::new_v4().to_string();
+        let key = Uuid::new_v4().to_string();
+
+        repo.reserve_idempotency_key(
+            &relayer_id,
+            &key,
+            &test_idempotency_record("fp-1", "tx-new"),
+            3600,
+        )
+        .await
+        .unwrap();
+
+        assert!(!repo
+            .release_idempotency_key_if_unused(&relayer_id, &key, "tx-old")
+            .await
+            .unwrap());
+        assert!(repo
+            .get_idempotency_record(&relayer_id, &key)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_release_idempotency_key_if_unused_keeps_key_when_tx_stored() {
+        let repo = setup_test_repo().await;
+        let key = Uuid::new_v4().to_string();
+        let tx_id = Uuid::new_v4().to_string();
+        let tx = create_test_transaction(&tx_id);
+        let relayer_id = tx.relayer_id.clone();
+
+        repo.reserve_idempotency_key(
+            &relayer_id,
+            &key,
+            &test_idempotency_record("fp-1", &tx_id),
+            3600,
+        )
+        .await
+        .unwrap();
+        repo.create(tx).await.unwrap();
+
+        assert!(!repo
+            .release_idempotency_key_if_unused(&relayer_id, &key, &tx_id)
+            .await
+            .unwrap());
+        assert!(repo
+            .get_idempotency_record(&relayer_id, &key)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn version_guard_rejects_stale_patch() {
+        let repo = setup_test_repo().await;
+        let tx = repo
+            .create(create_test_transaction("version-conflict"))
+            .await
+            .unwrap();
+        let patch = TransactionUpdateRequest {
+            status_reason: Some("winner".into()),
+            ..Default::default()
+        };
+        let winner = repo
+            .partial_update_if_version(tx.id.clone(), 0, patch)
+            .await
+            .unwrap();
+        assert_eq!(winner.version, 1);
+        let result = repo
+            .partial_update_if_version(
+                tx.id.clone(),
+                0,
+                TransactionUpdateRequest {
+                    status: Some(TransactionStatus::Failed),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(RepositoryError::ConcurrentUpdateConflict(_))
+        ));
+        let stored = repo.get_by_id(tx.id).await.unwrap();
+        assert_eq!(stored.status, tx.status);
+        assert_eq!(stored.status_reason.as_deref(), Some("winner"));
+        assert_eq!(stored.version, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn plain_patch_increments_version() {
+        let repo = setup_test_repo().await;
+        let tx = repo
+            .create(create_test_transaction("version-plain"))
+            .await
+            .unwrap();
+        let updated = repo
+            .partial_update(tx.id, TransactionUpdateRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(updated.version, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn failure_counters_preserve_version() {
+        let repo = setup_test_repo().await;
+        let tx = repo
+            .create(create_test_transaction("version-counters"))
+            .await
+            .unwrap();
+        let tx = repo
+            .partial_update(tx.id, TransactionUpdateRequest::default())
+            .await
+            .unwrap();
+        repo.increment_status_check_failures(tx.id.clone())
+            .await
+            .unwrap();
+        let counted = repo.get_by_id(tx.id.clone()).await.unwrap();
+        assert_eq!(counted.version, tx.version);
+        assert_eq!(counted.metadata.unwrap().consecutive_failures, 1);
+        repo.reset_status_check_consecutive_failures(tx.id.clone())
+            .await
+            .unwrap();
+        let reset = repo.get_by_id(tx.id).await.unwrap();
+        assert_eq!(reset.version, tx.version);
+        assert_eq!(reset.metadata.unwrap().consecutive_failures, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn version_guard_preserves_final_status() {
+        let repo = setup_test_repo().await;
+        let mut tx = create_test_transaction("version-final");
+        tx.status = TransactionStatus::Failed;
+        let tx = repo.create(tx).await.unwrap();
+        let updated = repo
+            .partial_update_if_version(
+                tx.id,
+                0,
+                TransactionUpdateRequest {
+                    status: Some(TransactionStatus::Sent),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.status, TransactionStatus::Failed);
+        assert_eq!(updated.version, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn stale_patch_does_not_change_indexes() {
+        let repo = setup_test_repo().await;
+        let tx = repo
+            .create(create_test_transaction("version-index"))
+            .await
+            .unwrap();
+        repo.partial_update(tx.id.clone(), TransactionUpdateRequest::default())
+            .await
+            .unwrap();
+        let mut data = tx.network_data.get_evm_transaction_data().unwrap();
+        data.nonce = Some(99);
+        let result = repo
+            .partial_update_if_version(
+                tx.id.clone(),
+                0,
+                TransactionUpdateRequest {
+                    network_data: Some(NetworkTransactionData::Evm(data)),
+                    status: Some(TransactionStatus::Failed),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(RepositoryError::ConcurrentUpdateConflict(_))
+        ));
+        assert!(repo
+            .find_by_nonce_on_primary(&tx.relayer_id, 99)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(repo
+            .find_by_nonce_on_primary(&tx.relayer_id, 1)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(status_member_exists(&repo, &tx.relayer_id, &tx.status, &tx.id).await);
+        assert!(
+            !status_member_exists(&repo, &tx.relayer_id, &TransactionStatus::Failed, &tx.id).await
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn legacy_record_starts_at_version_zero() {
+        let repo = setup_test_repo().await;
+        let tx = repo
+            .create(create_test_transaction("version-legacy"))
+            .await
+            .unwrap();
+        let mut value = serde_json::to_value(&tx).unwrap();
+        value.as_object_mut().unwrap().remove("version");
+        let mut conn = repo
+            .get_connection(repo.connections.primary(), "legacy")
+            .await
+            .unwrap();
+        conn.set::<_, _, ()>(repo.tx_key(&tx.relayer_id, &tx.id), value.to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.get_by_id_on_primary(tx.id.clone())
+                .await
+                .unwrap()
+                .version,
+            0
+        );
+        assert_eq!(
+            repo.partial_update_if_version(tx.id, 0, TransactionUpdateRequest::default())
+                .await
+                .unwrap()
+                .version,
+            1
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn lost_presign_reply_is_applied_and_claim_visible() {
+        let repo = setup_test_repo().await;
+        let mut tx = create_test_transaction("version-lost-reply");
+        let mut data = tx.network_data.get_evm_transaction_data().unwrap();
+        data.nonce = None;
+        tx.network_data = NetworkTransactionData::Evm(data.clone());
+        let tx = repo.create(tx).await.unwrap();
+        data.nonce = Some(7);
+        DISCARD_PATCH_REPLY.with(|flag| flag.set(true));
+        let result = repo
+            .partial_update_if_version(
+                tx.id.clone(),
+                0,
+                TransactionUpdateRequest {
+                    network_data: Some(NetworkTransactionData::Evm(data)),
+                    ..Default::default()
+                },
+            )
+            .await;
+        // The retry recognises its own applied write.
+        assert_eq!(result.unwrap().version, 1);
+        let stored = repo
+            .find_by_nonce_on_primary(&tx.relayer_id, 7)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.id, tx.id);
+        assert_eq!(stored.version, 1);
+        assert_eq!(stored.status, TransactionStatus::Pending);
+        assert_eq!(
+            repo.get_nonce_occupancy(&tx.relayer_id, 7, 8)
+                .await
+                .unwrap(),
+            vec![(7, Some(TransactionStatus::Pending))]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn failed_index_refresh_returns_applied_release() {
+        let repo = setup_test_repo().await;
+        let tx = repo
+            .create(create_test_transaction("version-index-refresh"))
+            .await
+            .unwrap();
+        let NetworkTransactionData::Evm(mut data) = tx.network_data.clone() else {
+            panic!("evm test transaction");
+        };
+        let new_nonce = data.nonce.unwrap_or(0) + 1000;
+        data.nonce = Some(new_nonce);
+        FAIL_PATCH_INDEXES.with(|flag| flag.set(true));
+        // A release write that also moves the nonce: its caller sends only on Ok.
+        let released = repo
+            .partial_update_if_version(
+                tx.id.clone(),
+                0,
+                TransactionUpdateRequest {
+                    status: Some(TransactionStatus::Submitted),
+                    network_data: Some(NetworkTransactionData::Evm(data)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        // The refresh never ran; the script alone indexed the new nonce.
+        let by_nonce = repo
+            .find_by_nonce_on_primary(&tx.relayer_id, new_nonce)
+            .await
+            .unwrap()
+            .expect("nonce indexed by the patch script");
+        assert_eq!(by_nonce.id, tx.id);
+        assert_eq!(released.status, TransactionStatus::Submitted);
+        assert_eq!(released.version, 1);
+        let stored = repo.get_by_id_on_primary(tx.id.clone()).await.unwrap();
+        assert_eq!(stored.version, 1);
+        assert_eq!(stored.status, TransactionStatus::Submitted);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn lost_final_reply_returns_applied_write() {
+        let repo = setup_test_repo().await;
+        let tx = repo
+            .create(create_test_transaction("version-lost-final"))
+            .await
+            .unwrap();
+        DISCARD_PATCH_REPLY.with(|flag| flag.set(true));
+        let updated = repo
+            .partial_update_if_version(
+                tx.id.clone(),
+                0,
+                TransactionUpdateRequest {
+                    status: Some(TransactionStatus::Failed),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.status, TransactionStatus::Failed);
+        assert_eq!(updated.version, 1);
+
+        // Another writer's write clears the token: the same stale version conflicts.
+        repo.partial_update(tx.id.clone(), TransactionUpdateRequest::default())
+            .await
+            .unwrap();
+        let result = repo
+            .partial_update_if_version(tx.id, 1, TransactionUpdateRequest::default())
+            .await;
+        assert!(matches!(
+            result,
+            Err(RepositoryError::ConcurrentUpdateConflict(_))
+        ));
     }
 }

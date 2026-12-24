@@ -16,12 +16,11 @@ use crate::{
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
-use soroban_rs::xdr::{
-    DecoratedSignature, Hash, HashIdPreimage, HashIdPreimageSorobanAuthorization, Limits, ReadXdr,
-    ScBytes, ScMap, ScMapEntry, ScSymbol, ScVal, ScVec, Signature, SignatureHint,
-    SorobanAddressCredentials, SorobanAuthorizationEntry, SorobanCredentials, Transaction,
+use stellar_xdr::{
+    DecoratedSignature, Hash, Limits, ReadXdr, Signature, SignatureHint, Transaction,
     TransactionEnvelope, WriteXdr,
 };
+use tokio::sync::OnceCell;
 use tracing::debug;
 
 pub type DefaultAwsKmsService = AwsKmsService;
@@ -31,12 +30,17 @@ where
     T: AwsKmsStellarService,
 {
     aws_kms_service: T,
+    /// Cached signature hint (last 4 bytes of the public key), computed once on first use.
+    cached_hint: OnceCell<SignatureHint>,
 }
 
 impl AwsKmsSigner<DefaultAwsKmsService> {
     /// Creates a new AwsKmsSigner with the default AwsKmsService
     pub fn new(aws_kms_service: DefaultAwsKmsService) -> Self {
-        Self { aws_kms_service }
+        Self {
+            aws_kms_service,
+            cached_hint: OnceCell::new(),
+        }
     }
 }
 
@@ -44,7 +48,10 @@ impl AwsKmsSigner<DefaultAwsKmsService> {
 impl<T: AwsKmsStellarService> AwsKmsSigner<T> {
     /// Creates a new AwsKmsSigner with a custom service implementation for testing
     pub fn new_for_testing(aws_kms_service: T) -> Self {
-        Self { aws_kms_service }
+        Self {
+            aws_kms_service,
+            cached_hint: OnceCell::new(),
+        }
     }
 }
 
@@ -181,12 +188,9 @@ impl<T: AwsKmsStellarService> AwsKmsSigner<T> {
         let hint = self.get_signature_hint().await?;
 
         // Convert signature bytes to BytesM<64>
-        let signature_bytes_m =
-            soroban_rs::xdr::BytesM::try_from(signature_bytes).map_err(|_| {
-                SignerError::SigningError(
-                    "Failed to convert signature to BytesM format".to_string(),
-                )
-            })?;
+        let signature_bytes_m = stellar_xdr::BytesM::try_from(signature_bytes).map_err(|_| {
+            SignerError::SigningError("Failed to convert signature to BytesM format".to_string())
+        })?;
 
         Ok(DecoratedSignature {
             hint,
@@ -194,51 +198,26 @@ impl<T: AwsKmsStellarService> AwsKmsSigner<T> {
         })
     }
 
-    /// Get the signature hint for this signer (last 4 bytes of the public key)
+    /// Get the signature hint for this signer (last 4 bytes of the public key).
+    ///
+    /// The hint is computed once and cached for the lifetime of the signer,
+    /// since it is deterministic for a given KMS key.
     async fn get_signature_hint(&self) -> Result<SignatureHint, SignerError> {
-        // Get the public key to derive the signature hint
-        let stellar_address = self
-            .aws_kms_service
-            .get_stellar_address()
-            .await
-            .map_err(|e| {
-                SignerError::SigningError(format!(
-                    "Failed to retrieve Stellar address from AWS KMS: {e}"
-                ))
-            })?;
-
-        // Extract hint from the public key (last 4 bytes of public key)
-        match stellar_address {
-            Address::Stellar(addr) => {
-                // Parse the Stellar address to get the public key
-                use stellar_strkey::ed25519::PublicKey;
-                let pk = PublicKey::from_string(&addr).map_err(|e| {
-                    SignerError::SigningError(format!(
-                        "Failed to parse Stellar address '{addr}': {e}"
-                    ))
-                })?;
-                let pk_bytes = pk.0;
-
-                // Safety check: ensure we have enough bytes for the hint
-                if pk_bytes.len() < 4 {
-                    return Err(SignerError::SigningError(format!(
-                        "Public key too short for signature hint: {} bytes",
-                        pk_bytes.len()
-                    )));
-                }
-
-                let hint_bytes: [u8; 4] =
-                    pk_bytes[pk_bytes.len() - 4..].try_into().map_err(|_| {
-                        SignerError::SigningError(
-                            "Failed to create signature hint from public key".to_string(),
-                        )
+        self.cached_hint
+            .get_or_try_init(|| async {
+                let address = self
+                    .aws_kms_service
+                    .get_stellar_address()
+                    .await
+                    .map_err(|e| {
+                        SignerError::SigningError(format!(
+                            "Failed to retrieve Stellar address from AWS KMS: {e}"
+                        ))
                     })?;
-                Ok(SignatureHint(hint_bytes))
-            }
-            _ => Err(SignerError::SigningError(format!(
-                "Expected Stellar address, got: {stellar_address:?}"
-            ))),
-        }
+                super::derive_signature_hint(&address)
+            })
+            .await
+            .cloned()
     }
 }
 
@@ -285,14 +264,14 @@ mod tests {
         models::{StellarTransactionData, TransactionInput},
         services::{AwsKmsError, MockAwsKmsStellarService},
     };
-    use soroban_rs::xdr::{SequenceNumber, TransactionV0, TransactionV0Envelope, Uint256};
     use stellar_strkey::ed25519::PublicKey;
+    use stellar_xdr::{SequenceNumber, TransactionV0, TransactionV0Envelope, Uint256};
 
     #[tokio::test]
     async fn test_address() {
         use stellar_strkey::ed25519::PublicKey as StrKeyPublicKey;
         let test_pk = StrKeyPublicKey([0u8; 32]);
-        let test_address = test_pk.to_string();
+        let test_address = format!("{test_pk}");
 
         let mut mock_service = MockAwsKmsStellarService::new();
         let test_address_for_mock = test_address.clone();
@@ -320,7 +299,7 @@ mod tests {
         // Create test Stellar address - use all zeros public key
         use stellar_strkey::ed25519::PublicKey as StrKeyPublicKey;
         let test_pk = StrKeyPublicKey([0u8; 32]);
-        let test_address = test_pk.to_string();
+        let test_address = format!("{test_pk}");
         let source_pk = PublicKey::from_string(&test_address).unwrap();
 
         // Create a simple unsigned transaction envelope
@@ -329,9 +308,9 @@ mod tests {
             fee: 100,
             seq_num: SequenceNumber(1),
             time_bounds: None,
-            memo: soroban_rs::xdr::Memo::None,
+            memo: stellar_xdr::Memo::None,
             operations: vec![].try_into().unwrap(),
-            ext: soroban_rs::xdr::TransactionV0Ext::V0,
+            ext: stellar_xdr::TransactionV0Ext::V0,
         };
 
         let envelope = TransactionEnvelope::TxV0(TransactionV0Envelope {
@@ -415,7 +394,7 @@ mod tests {
     async fn test_sign_transaction_with_operations_input_success() {
         use stellar_strkey::ed25519::PublicKey as StrKeyPublicKey;
         let test_pk = StrKeyPublicKey([0u8; 32]);
-        let test_address = test_pk.to_string();
+        let test_address = format!("{test_pk}");
 
         let mut mock_service = MockAwsKmsStellarService::new();
         mock_service.expect_sign_stellar().times(1).returning(|_| {
@@ -482,7 +461,7 @@ mod tests {
     async fn test_sign_transaction_with_invalid_signature_length() {
         use stellar_strkey::ed25519::PublicKey as StrKeyPublicKey;
         let test_pk = StrKeyPublicKey([0u8; 32]);
-        let test_address = test_pk.to_string();
+        let test_address = format!("{test_pk}");
 
         let mut mock_service = MockAwsKmsStellarService::new();
         mock_service.expect_sign_stellar().times(1).returning(|_| {
@@ -525,7 +504,7 @@ mod tests {
     async fn test_sign_transaction_with_kms_service_error() {
         use stellar_strkey::ed25519::PublicKey as StrKeyPublicKey;
         let test_pk = StrKeyPublicKey([0u8; 32]);
-        let test_address = test_pk.to_string();
+        let test_address = format!("{test_pk}");
 
         let mut mock_service = MockAwsKmsStellarService::new();
         mock_service.expect_sign_stellar().times(1).returning(|_| {
@@ -563,6 +542,57 @@ mod tests {
                 assert!(msg.contains("KMS service unavailable"));
             }
             _ => panic!("Expected SigningError about KMS service"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sign_xdr_hint_retrieval_failure() {
+        // Tests the get_signature_hint() error path when get_stellar_address fails
+        // inside the OnceCell init closure
+        let mut mock_service = MockAwsKmsStellarService::new();
+        mock_service
+            .expect_get_stellar_address()
+            .times(1)
+            .returning(|| {
+                Box::pin(async { Err(AwsKmsError::GetError("key not found".to_string())) })
+            });
+        // sign_stellar succeeds but hint retrieval will fail
+        mock_service
+            .expect_sign_stellar()
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(vec![1u8; 64]) }));
+
+        let signer = AwsKmsSigner::new_for_testing(mock_service);
+
+        use stellar_strkey::ed25519::PublicKey as StrKeyPublicKey;
+        let test_pk = StrKeyPublicKey([0u8; 32]);
+        let test_address = format!("{test_pk}");
+
+        let tx_data = StellarTransactionData {
+            source_account: test_address,
+            fee: Some(100),
+            sequence_number: Some(1),
+            transaction_input: TransactionInput::Operations(vec![]),
+            memo: None,
+            valid_until: None,
+            network_passphrase: "Test SDF Network ; September 2015".to_string(),
+            signatures: Vec::new(),
+            hash: None,
+            simulation_transaction_data: None,
+            signed_envelope_xdr: None,
+            transaction_result_xdr: None,
+        };
+
+        let result = signer
+            .sign_transaction(NetworkTransactionData::Stellar(tx_data))
+            .await;
+
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            SignerError::SigningError(msg) => {
+                assert!(msg.contains("Failed to retrieve Stellar address from AWS KMS"));
+            }
+            e => panic!("Expected SigningError about address retrieval, got: {e:?}"),
         }
     }
 }

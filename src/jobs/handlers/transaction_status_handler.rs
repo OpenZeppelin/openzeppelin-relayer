@@ -10,7 +10,9 @@ use tracing::{debug, info, instrument, warn};
 
 use crate::{
     constants::{get_max_consecutive_status_failures, get_max_total_status_failures},
-    domain::{get_relayer_transaction, get_transaction_by_id, is_final_state, Transaction},
+    domain::{
+        get_relayer_transaction, get_transaction_by_id_on_primary, is_final_state, Transaction,
+    },
     jobs::{Job, StatusCheckContext, TransactionStatusCheck},
     models::{
         ApiError, DefaultAppState, TransactionError, TransactionMetadata, TransactionRepoModel,
@@ -118,11 +120,7 @@ where
                 }
             }
 
-            // Return error to trigger retry
-            Err(HandlerError::Retry(format!(
-                "transaction status: {:?} - not in final state, retrying",
-                tx.status
-            )))
+            Err(HandlerError::NotYetFinal(tx.status))
         }
         Err(e) => {
             if e.downcast_ref::<TransactionError>()
@@ -131,9 +129,9 @@ where
                 info!(
                     error = %e,
                     tx_id = %tx_id,
-                    "status check lost a concurrent update race, completing job without counter changes"
+                    "status check lost a concurrent update race, retrying without counter changes"
                 );
-                return Ok(());
+                return Err(HandlerError::Retry(e.to_string()));
             }
 
             // Check if this is a permanent failure that shouldn't retry
@@ -205,7 +203,7 @@ async fn handle_request(
     );
 
     // Fetch transaction - if this fails, we can't read counters yet
-    let transaction = match get_transaction_by_id(tx_id.clone(), state).await {
+    let transaction = match get_transaction_by_id_on_primary(tx_id.clone(), state).await {
         Ok(tx) => tx,
         Err(ApiError::NotFound(msg)) => {
             // Transaction not found - permanent failure, don't retry
@@ -245,7 +243,7 @@ async fn handle_request(
         "handling transaction status check"
     );
 
-    // Build circuit breaker context
+    // Build circuit breaker context, attaching any job metadata (e.g., nonce recovery hints)
     let context = StatusCheckContext::new(
         meta.consecutive_failures,
         meta.total_failures,
@@ -253,7 +251,8 @@ async fn handle_request(
         max_consecutive,
         max_total,
         network_type,
-    );
+    )
+    .with_job_metadata(status_request.metadata.clone());
 
     // Get relayer transaction handler
     let relayer_transaction =
@@ -308,7 +307,7 @@ mod tests {
     use super::*;
     use crate::{
         models::{NetworkType, TransactionStatus},
-        repositories::MockTransactionRepository,
+        repositories::{MockTransactionRepository, Repository, TransactionRepositoryStorage},
     };
     use std::collections::HashMap;
 
@@ -455,19 +454,52 @@ mod tests {
             assert_eq!(new_total, 11);
         }
 
-        /// Tests that consecutive counter resets to 0 on success (non-final)
-        #[test]
-        fn test_consecutive_reset_on_success() {
-            // When status check succeeds but tx is not final,
-            // consecutive should reset to 0, total stays unchanged
-            let total: u32 = 20;
+        #[tokio::test]
+        async fn test_non_final_success_resets_consecutive_counter() {
+            let tx_repo = TransactionRepositoryStorage::new_in_memory();
+            let tx_id = "tx-noop-poll".to_string();
+            let metadata = TransactionMetadata {
+                consecutive_failures: 3,
+                total_failures: 20,
+                ..Default::default()
+            };
+            let tx = TransactionRepoModel {
+                id: tx_id.clone(),
+                status: TransactionStatus::Submitted,
+                metadata: Some(metadata.clone()),
+                ..Default::default()
+            };
+            tx_repo.create(tx.clone()).await.unwrap();
 
-            // On success, consecutive resets
-            let new_consecutive = 0;
-            let new_total = total; // unchanged
+            let result = handle_result(Ok(tx), &tx_repo, &tx_id, Some(metadata), true).await;
 
-            assert_eq!(new_consecutive, 0);
-            assert_eq!(new_total, 20);
+            assert!(matches!(
+                result,
+                Err(HandlerError::NotYetFinal(TransactionStatus::Submitted))
+            ));
+            let updated = tx_repo.get_by_id(tx_id).await.unwrap();
+            let updated_metadata = updated.metadata.unwrap();
+            assert_eq!(updated_metadata.consecutive_failures, 0);
+            assert_eq!(updated_metadata.total_failures, 20);
+        }
+
+        /// An RPC or repository error must stay an ordinary retry, never `NotYetFinal`,
+        /// so it keeps the failure backoff instead of the configured interval.
+        #[tokio::test]
+        async fn test_transient_failure_remains_ordinary_retry() {
+            let tx_repo = MockTransactionRepository::new();
+            let result = handle_result(
+                Err(eyre::eyre!("rpc unavailable")),
+                &tx_repo,
+                "tx-1",
+                None,
+                true,
+            )
+            .await;
+
+            assert!(
+                matches!(result, Err(HandlerError::Retry(message)) if message == "rpc unavailable")
+            );
         }
 
         /// Tests that final states are correctly identified for cleanup
@@ -511,7 +543,7 @@ mod tests {
         use super::*;
 
         #[tokio::test]
-        async fn test_handle_result_ignores_concurrent_update_conflict() {
+        async fn test_handle_result_retries_conflict_without_counter_changes() {
             let tx_repo = MockTransactionRepository::new();
 
             let result = handle_result(
@@ -527,7 +559,7 @@ mod tests {
             )
             .await;
 
-            assert!(result.is_ok());
+            assert!(matches!(result, Err(HandlerError::Retry(_))));
         }
 
         #[test]
@@ -539,6 +571,10 @@ mod tests {
                     total_failures: 10,
                     insufficient_fee_retries: 2,
                     try_again_later_retries: 1,
+                    nonce_too_high_retries: 0,
+                    nonce_used_seen_at_block: None,
+                    nonce_used_seen_at: None,
+                    accepted_sends: 0,
                 }),
                 should_retry_on_error: true,
             };
@@ -587,6 +623,10 @@ mod tests {
                     total_failures: 7,
                     insufficient_fee_retries: 1,
                     try_again_later_retries: 0,
+                    nonce_too_high_retries: 0,
+                    nonce_used_seen_at_block: None,
+                    nonce_used_seen_at: None,
+                    accepted_sends: 0,
                 }),
                 should_retry_on_error: true,
             };

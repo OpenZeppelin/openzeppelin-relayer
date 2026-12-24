@@ -23,7 +23,10 @@ use crate::{
         RelayerError, RelayerRepoModel, SignerError, StellarNetwork, StellarValidationError,
         TransactionError, U256,
     },
-    utils::{deserialize_optional_u128, serialize_optional_u128},
+    utils::{
+        deserialize_i64, deserialize_optional_i64, deserialize_optional_u128, serialize_i64,
+        serialize_optional_i64, serialize_optional_u128,
+    },
 };
 use alloy::{
     consensus::{TxEip1559, TxLegacy},
@@ -33,14 +36,14 @@ use alloy::{
 
 use chrono::{Duration, Utc};
 use serde::{Deserialize, Serialize};
-use soroban_rs::xdr::{TransactionEnvelope, TransactionV1Envelope, VecM};
 use std::{convert::TryFrom, str::FromStr};
+use stellar_xdr::{TransactionEnvelope, TransactionV1Envelope, VecM};
 use strum::Display;
 
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use soroban_rs::xdr::Transaction as SorobanTransaction;
+use stellar_xdr::Transaction as SorobanTransaction;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ToSchema, Display)]
 #[serde(rename_all = "lowercase")]
@@ -69,6 +72,31 @@ pub struct TransactionMetadata {
     /// Number of submission retries triggered by Stellar TRY_AGAIN_LATER responses
     #[serde(default)]
     pub try_again_later_retries: u32,
+    /// Number of submission retries triggered by EVM "nonce too high" errors
+    #[serde(default)]
+    pub nonce_too_high_retries: u32,
+    /// First block observed with a used EVM nonce and no receipt.
+    #[serde(default)]
+    pub nonce_used_seen_at_block: Option<u64>,
+    /// When the used EVM nonce was first observed (RFC 3339).
+    #[serde(default)]
+    pub nonce_used_seen_at: Option<String>,
+    /// Number of EVM sends that returned Ok from the node.
+    #[serde(default)]
+    pub accepted_sends: u64,
+}
+
+impl TransactionMetadata {
+    /// Returns a copy with `nonce_too_high_retries` reset to 0, or `None` if already 0.
+    pub fn with_nonce_retries_reset(&self) -> Option<Self> {
+        if self.nonce_too_high_retries == 0 {
+            return None;
+        }
+        Some(Self {
+            nonce_too_high_retries: 0,
+            ..self.clone()
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -105,6 +133,9 @@ pub struct TransactionUpdateRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransactionRepoModel {
+    /// Monotonic revision. Never reset while this record exists.
+    #[serde(default)]
+    pub version: u64,
     pub id: String,
     pub relayer_id: String,
     pub status: TransactionStatus,
@@ -195,7 +226,13 @@ impl TransactionRepoModel {
         if let Some(delete_at) = update.delete_at {
             self.delete_at = Some(delete_at);
         }
-        if let Some(metadata) = update.metadata {
+        if let Some(mut metadata) = update.metadata {
+            // Breaker counters are written only by their own repository calls,
+            // which do not bump the version. Keep the stored values so a patch
+            // built from an older snapshot cannot roll them back.
+            let stored = self.metadata.as_ref();
+            metadata.consecutive_failures = stored.map_or(0, |m| m.consecutive_failures);
+            metadata.total_failures = stored.map_or(0, |m| m.total_failures);
             self.metadata = Some(metadata);
         }
     }
@@ -438,6 +475,7 @@ impl Default for EvmTransactionData {
 impl Default for TransactionRepoModel {
     fn default() -> Self {
         Self {
+            version: 0,
             id: "00000000-0000-0000-0000-000000000001".to_string(),
             relayer_id: "00000000-0000-0000-0000-000000000002".to_string(),
             status: TransactionStatus::Pending,
@@ -505,7 +543,13 @@ pub enum TransactionInput {
     /// Pre-built unsigned XDR that needs signing
     UnsignedXdr(String),
     /// Pre-built signed XDR that needs fee-bumping
-    SignedXdr { xdr: String, max_fee: i64 },
+    SignedXdr {
+        xdr: String,
+        // String-encoded like `sequence_number` to stay precise through storage
+        // serialization; see `serialize_i64`.
+        #[serde(serialize_with = "serialize_i64", deserialize_with = "deserialize_i64")]
+        max_fee: i64,
+    },
     /// Soroban gas abstraction: FeeForwarder transaction with user's signed auth entry
     /// The XDR is the FeeForwarder transaction from /build, and the signed_auth_entry
     /// contains the user's signed SorobanAuthorizationEntry to be injected.
@@ -610,6 +654,13 @@ impl TransactionInput {
 pub struct StellarTransactionData {
     pub source_account: String,
     pub fee: Option<u32>,
+    // String-encoded to keep large i64s precise through storage serialization;
+    // see `serialize_optional_i64`.
+    #[serde(
+        serialize_with = "serialize_optional_i64",
+        deserialize_with = "deserialize_optional_i64",
+        default
+    )]
     pub sequence_number: Option<i64>,
     pub memo: Option<MemoSpec>,
     pub valid_until: Option<String>,
@@ -790,7 +841,7 @@ impl StellarTransactionData {
 
     // Helper method to parse XDR envelope
     fn parse_xdr_envelope(&self, xdr: &str) -> Result<TransactionEnvelope, SignerError> {
-        use soroban_rs::xdr::{Limits, ReadXdr};
+        use stellar_xdr::{Limits, ReadXdr};
         TransactionEnvelope::from_xdr_base64(xdr, Limits::none())
             .map_err(|e| SignerError::ConversionError(format!("Invalid XDR: {e}")))
     }
@@ -800,7 +851,7 @@ impl StellarTransactionData {
         &self,
         envelope: TransactionEnvelope,
     ) -> Result<TransactionEnvelope, SignerError> {
-        use soroban_rs::xdr::{Limits, ReadXdr, WriteXdr};
+        use stellar_xdr::{Limits, ReadXdr, WriteXdr};
 
         // Serialize and re-parse to get a mutable version
         let envelope_xdr = envelope.to_xdr_base64(Limits::none()).map_err(|e| {
@@ -853,7 +904,7 @@ impl StellarTransactionData {
     /// Return a new instance with simulation data applied (fees and transaction extension).
     pub fn with_simulation_data(
         mut self,
-        sim_response: soroban_rs::stellar_rpc_client::SimulateTransactionResponse,
+        sim_response: stellar_rpc_client::SimulateTransactionResponse,
         operations_count: u64,
     ) -> Result<Self, SignerError> {
         use tracing::info;
@@ -929,6 +980,7 @@ impl
             NetworkTransactionRequest::Evm(evm_request) => {
                 let network = EvmNetwork::try_from(network_model.clone())?;
                 Ok(Self {
+                    version: 0,
                     id: Uuid::new_v4().to_string(),
                     relayer_id: relayer_model.id.clone(),
                     status: TransactionStatus::Pending,
@@ -963,6 +1015,7 @@ impl
                 })
             }
             NetworkTransactionRequest::Solana(solana_request) => Ok(Self {
+                version: 0,
                 id: Uuid::new_v4().to_string(),
                 relayer_id: relayer_model.id.clone(),
                 status: TransactionStatus::Pending,
@@ -1009,6 +1062,7 @@ impl
                 };
 
                 Ok(Self {
+                    version: 0,
                     id: Uuid::new_v4().to_string(),
                     relayer_id: relayer_model.id.clone(),
                     status: TransactionStatus::Pending,
@@ -1190,8 +1244,8 @@ impl From<&[u8; 65]> for EvmTransactionDataSignature {
 #[cfg(test)]
 mod tests {
     use lazy_static::lazy_static;
-    use soroban_rs::xdr::{BytesM, Signature, SignatureHint};
     use std::sync::Mutex;
+    use stellar_xdr::{BytesM, Signature, SignatureHint};
 
     use super::*;
     use crate::{
@@ -1229,6 +1283,74 @@ mod tests {
         assert_eq!(signature.s.len(), 64); // 32 bytes in hex
         assert_eq!(signature.v, 27);
         assert_eq!(signature.sig.len(), 130); // 65 bytes in hex
+    }
+
+    #[test]
+    fn test_transaction_metadata_nonce_too_high_retries_default() {
+        let metadata = TransactionMetadata::default();
+        assert_eq!(metadata.nonce_too_high_retries, 0);
+        assert_eq!(metadata.nonce_used_seen_at_block, None);
+        assert_eq!(metadata.consecutive_failures, 0);
+        assert_eq!(metadata.total_failures, 0);
+        assert_eq!(metadata.insufficient_fee_retries, 0);
+        assert_eq!(metadata.try_again_later_retries, 0);
+    }
+
+    #[test]
+    fn test_transaction_metadata_backward_compatibility() {
+        // Simulate an old JSON payload without the nonce_too_high_retries field
+        let old_json = r#"{
+            "consecutive_failures": 1,
+            "total_failures": 2,
+            "insufficient_fee_retries": 3,
+            "try_again_later_retries": 4
+        }"#;
+
+        let metadata: TransactionMetadata = serde_json::from_str(old_json).unwrap();
+        assert_eq!(metadata.consecutive_failures, 1);
+        assert_eq!(metadata.total_failures, 2);
+        assert_eq!(metadata.insufficient_fee_retries, 3);
+        assert_eq!(metadata.try_again_later_retries, 4);
+        // Missing field should default to 0
+        assert_eq!(metadata.nonce_too_high_retries, 0);
+        assert_eq!(metadata.nonce_used_seen_at_block, None);
+    }
+
+    #[test]
+    fn test_with_nonce_retries_reset_returns_none_when_zero() {
+        let metadata = TransactionMetadata {
+            consecutive_failures: 2,
+            total_failures: 5,
+            insufficient_fee_retries: 1,
+            try_again_later_retries: 3,
+            nonce_too_high_retries: 0,
+            nonce_used_seen_at_block: None,
+            nonce_used_seen_at: None,
+            accepted_sends: 0,
+        };
+        assert!(metadata.with_nonce_retries_reset().is_none());
+    }
+
+    #[test]
+    fn test_with_nonce_retries_reset_returns_reset_metadata() {
+        let metadata = TransactionMetadata {
+            consecutive_failures: 2,
+            total_failures: 5,
+            insufficient_fee_retries: 1,
+            try_again_later_retries: 3,
+            nonce_too_high_retries: 3,
+            nonce_used_seen_at_block: None,
+            nonce_used_seen_at: None,
+            accepted_sends: 0,
+        };
+        let result = metadata.with_nonce_retries_reset();
+        assert!(result.is_some());
+        let reset = result.unwrap();
+        assert_eq!(reset.nonce_too_high_retries, 0);
+        assert_eq!(reset.consecutive_failures, 2);
+        assert_eq!(reset.total_failures, 5);
+        assert_eq!(reset.insufficient_fee_retries, 1);
+        assert_eq!(reset.try_again_later_retries, 3);
     }
 
     #[test]
@@ -1296,6 +1418,7 @@ mod tests {
         };
 
         let tx = TransactionRepoModel {
+            version: 0,
             id: "tx-1".to_string(),
             relayer_id: "relayer-1".to_string(),
             status: TransactionStatus::Failed,
@@ -1675,6 +1798,106 @@ mod tests {
     }
 
     #[test]
+    fn test_stellar_sequence_number_serializes_as_string() {
+        // sequence_number must serialize as a JSON string so it survives a
+        // Redis/Lua cjson decode->encode round-trip. Lua 5.1 (bundled by
+        // Redis) has no integer type, so a large i64 stored as a bare JSON
+        // number is re-emitted as a float (e.g. 643918676885760.0), which
+        // then fails to deserialize back into i64. A quoted string is opaque
+        // to cjson and round-trips untouched.
+        let mut tx = test_stellar_tx_data();
+        tx.sequence_number = Some(643918676885760);
+
+        let json = serde_json::to_string(&tx).unwrap();
+
+        assert!(
+            json.contains(r#""sequence_number":"643918676885760""#),
+            "sequence_number should serialize as a string, got: {json}"
+        );
+    }
+
+    #[test]
+    fn test_stellar_sequence_number_deserializes_from_corrupted_float() {
+        // Regression for the GCP crash: transactions already stored in Redis
+        // hold sequence_number as a float (643918676885760.0) after a cjson
+        // round-trip. Deserialization must recover the integer value rather
+        // than erroring with "invalid type: floating point ..., expected i64".
+        let mut value = serde_json::to_value(test_stellar_tx_data()).unwrap();
+        value["sequence_number"] = serde_json::json!(643918676885760.0);
+        let json = serde_json::to_string(&value).unwrap();
+
+        let tx: StellarTransactionData = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(tx.sequence_number, Some(643918676885760));
+    }
+
+    #[test]
+    fn test_stellar_sequence_number_deserializes_from_legacy_integer() {
+        // Backward compat: records written before this fix hold a bare integer.
+        // (Passes today; guards us against regressing the legacy on-disk form.)
+        let mut value = serde_json::to_value(test_stellar_tx_data()).unwrap();
+        value["sequence_number"] = serde_json::json!(643918676885760_i64);
+        let json = serde_json::to_string(&value).unwrap();
+
+        let tx: StellarTransactionData = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(tx.sequence_number, Some(643918676885760));
+    }
+
+    fn signed_xdr_tx_data(max_fee: i64) -> StellarTransactionData {
+        let mut tx = test_stellar_tx_data();
+        tx.transaction_input = TransactionInput::SignedXdr {
+            xdr: "AAAA".to_string(),
+            max_fee,
+        };
+        tx
+    }
+
+    #[test]
+    fn test_stellar_signed_xdr_max_fee_serializes_as_string() {
+        // SignedXdr.max_fee is an i64 stored in Redis and re-encoded by the
+        // partial_update Lua script, so it has the same cjson float-corruption
+        // exposure as sequence_number and must serialize as a string too.
+        let json = serde_json::to_string(&signed_xdr_tx_data(643918676885760)).unwrap();
+
+        assert!(
+            json.contains(r#""max_fee":"643918676885760""#),
+            "max_fee should serialize as a string, got: {json}"
+        );
+    }
+
+    #[test]
+    fn test_stellar_signed_xdr_max_fee_deserializes_from_corrupted_float() {
+        // Regression: a SignedXdr tx whose max_fee was floatified by a cjson
+        // round-trip must still deserialize.
+        let mut value = serde_json::to_value(signed_xdr_tx_data(643918676885760)).unwrap();
+        value["transaction_input"]["SignedXdr"]["max_fee"] = serde_json::json!(643918676885760.0);
+        let json = serde_json::to_string(&value).unwrap();
+
+        let tx: StellarTransactionData = serde_json::from_str(&json).unwrap();
+
+        match tx.transaction_input {
+            TransactionInput::SignedXdr { max_fee, .. } => assert_eq!(max_fee, 643918676885760),
+            other => panic!("expected SignedXdr, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_stellar_signed_xdr_max_fee_deserializes_from_legacy_integer() {
+        // Backward compat with bare-integer records written before this fix.
+        let mut value = serde_json::to_value(signed_xdr_tx_data(35014)).unwrap();
+        value["transaction_input"]["SignedXdr"]["max_fee"] = serde_json::json!(35014_i64);
+        let json = serde_json::to_string(&value).unwrap();
+
+        let tx: StellarTransactionData = serde_json::from_str(&json).unwrap();
+
+        match tx.transaction_input {
+            TransactionInput::SignedXdr { max_fee, .. } => assert_eq!(max_fee, 35014),
+            other => panic!("expected SignedXdr, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn test_get_envelope_for_simulation() {
         let tx = test_stellar_tx_data();
         let env = tx.get_envelope_for_simulation();
@@ -1682,7 +1905,7 @@ mod tests {
         let env = env.unwrap();
         // Should be a TransactionV1Envelope with no signatures
         match env {
-            soroban_rs::xdr::TransactionEnvelope::Tx(tx_env) => {
+            stellar_xdr::TransactionEnvelope::Tx(tx_env) => {
                 assert_eq!(tx_env.signatures.len(), 0);
             }
             _ => {
@@ -1699,7 +1922,7 @@ mod tests {
         assert!(env.is_ok());
         let env = env.unwrap();
         match env {
-            soroban_rs::xdr::TransactionEnvelope::Tx(tx_env) => {
+            stellar_xdr::TransactionEnvelope::Tx(tx_env) => {
                 assert_eq!(tx_env.signatures.len(), 1);
             }
             _ => {
@@ -1820,6 +2043,7 @@ mod tests {
                 },
                 chain_id: Some(1),
                 required_confirmations: Some(12),
+                status_check: None,
                 features: None,
                 symbol: Some("ETH".to_string()),
                 gas_price_cache: None,
@@ -2290,7 +2514,7 @@ mod tests {
     fn test_stellar_transaction_data_serialization_roundtrip() {
         use crate::models::transaction::stellar::asset::AssetSpec;
         use crate::models::transaction::stellar::operation::OperationSpec;
-        use soroban_rs::xdr::{BytesM, Signature, SignatureHint};
+        use stellar_xdr::{BytesM, Signature, SignatureHint};
 
         // Create a dummy signature
         let hint = SignatureHint([1, 2, 3, 4]);
@@ -2441,8 +2665,8 @@ mod tests {
         // Test case 3: Signed XDR with fee_bump
         // Create a signed XDR by duplicating the test logic from xdr_tests
         let signed_xdr = {
-            use soroban_rs::xdr::{Limits, TransactionEnvelope, TransactionV1Envelope, WriteXdr};
             use stellar_strkey::ed25519::PublicKey;
+            use stellar_xdr::{Limits, TransactionEnvelope, TransactionV1Envelope, WriteXdr};
 
             // Use the same transaction structure but add a dummy signature
             let source_pk =
@@ -2452,41 +2676,39 @@ mod tests {
                 PublicKey::from_string("GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGSNFHEYVXM3XOJMDS674JZ")
                     .unwrap();
 
-            let payment_op = soroban_rs::xdr::PaymentOp {
-                destination: soroban_rs::xdr::MuxedAccount::Ed25519(soroban_rs::xdr::Uint256(
-                    dest_pk.0,
-                )),
-                asset: soroban_rs::xdr::Asset::Native,
+            let payment_op = stellar_xdr::PaymentOp {
+                destination: stellar_xdr::MuxedAccount::Ed25519(stellar_xdr::Uint256(dest_pk.0)),
+                asset: stellar_xdr::Asset::Native,
                 amount: 1000000,
             };
 
-            let operation = soroban_rs::xdr::Operation {
+            let operation = stellar_xdr::Operation {
                 source_account: None,
-                body: soroban_rs::xdr::OperationBody::Payment(payment_op),
+                body: stellar_xdr::OperationBody::Payment(payment_op),
             };
 
-            let operations: soroban_rs::xdr::VecM<soroban_rs::xdr::Operation, 100> =
+            let operations: stellar_xdr::VecM<stellar_xdr::Operation, 100> =
                 vec![operation].try_into().unwrap();
 
-            let tx = soroban_rs::xdr::Transaction {
-                source_account: soroban_rs::xdr::MuxedAccount::Ed25519(soroban_rs::xdr::Uint256(
+            let tx = stellar_xdr::Transaction {
+                source_account: stellar_xdr::MuxedAccount::Ed25519(stellar_xdr::Uint256(
                     source_pk.0,
                 )),
                 fee: 100,
-                seq_num: soroban_rs::xdr::SequenceNumber(1),
-                cond: soroban_rs::xdr::Preconditions::None,
-                memo: soroban_rs::xdr::Memo::None,
+                seq_num: stellar_xdr::SequenceNumber(1),
+                cond: stellar_xdr::Preconditions::None,
+                memo: stellar_xdr::Memo::None,
                 operations,
-                ext: soroban_rs::xdr::TransactionExt::V0,
+                ext: stellar_xdr::TransactionExt::V0,
             };
 
             // Add a dummy signature
-            let hint = soroban_rs::xdr::SignatureHint([0; 4]);
+            let hint = stellar_xdr::SignatureHint([0; 4]);
             let sig_bytes: Vec<u8> = vec![0u8; 64];
-            let sig_bytes_m: soroban_rs::xdr::BytesM<64> = sig_bytes.try_into().unwrap();
-            let sig = soroban_rs::xdr::DecoratedSignature {
+            let sig_bytes_m: stellar_xdr::BytesM<64> = sig_bytes.try_into().unwrap();
+            let sig = stellar_xdr::DecoratedSignature {
                 hint,
-                signature: soroban_rs::xdr::Signature(sig_bytes_m),
+                signature: stellar_xdr::Signature(sig_bytes_m),
             };
 
             let envelope = TransactionV1Envelope {
@@ -3117,6 +3339,7 @@ mod tests {
     /// Helper function to create a test transaction for testing delete_at functionality
     fn create_test_transaction() -> TransactionRepoModel {
         TransactionRepoModel {
+            version: 0,
             id: "test-transaction-id".to_string(),
             relayer_id: "test-relayer-id".to_string(),
             status: TransactionStatus::Pending,
@@ -3198,6 +3421,7 @@ mod tests {
     fn test_apply_partial_update_preserves_unchanged_fields() {
         // Create a test transaction with initial values
         let mut transaction = TransactionRepoModel {
+            version: 0,
             id: "test-tx".to_string(),
             relayer_id: "test-relayer".to_string(),
             status: TransactionStatus::Pending,

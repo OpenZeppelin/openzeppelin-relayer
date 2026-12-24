@@ -16,12 +16,16 @@
   "author": "OpenZeppelin",
   "license": "AGPL-3.0",
   "dependencies": {
-    "@openzeppelin/relayer-plugin-x402-facilitator": "^0.4.0",
+    "@openzeppelin/relayer-plugin-x402-facilitator": "^0.6.0",
     "@openzeppelin/relayer-sdk": "^1.10.0"
   },
   "devDependencies": {
     "@types/node": "^24.0.3",
     "ts-node": "^10.9.2",
     "typescript": "^5.3.3"
+  },
+  "overrides": {
+    "axios": ">=1.18.0",
+    "follow-redirects": ">=1.16.0"
   }
 }

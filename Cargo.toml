@@ -1,8 +1,8 @@
 [package]
 name = "openzeppelin-relayer"
-version = "1.4.0"
+version = "1.10.0"
 edition = "2021"
-rust-version = "1.88"         #MSRV
+rust-version = "1.93"         #MSRV
 
 [features]
 default = []
@@ -25,6 +25,8 @@ panic = "unwind"
 aws-config = { version = "1.6.3", features = ["behavior-version-latest"] }
 aws-sdk-kms = "1.91.0"
 aws-sdk-sqs = "1.56.0"
+aws-smithy-types = "1"
+aws-smithy-runtime-api = "1"
 actix-web = "4"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
@@ -37,7 +39,9 @@ dotenvy = "0.15"
 thiserror = "2"
 async-trait = "0.1"
 actix-rt = "2.0.0"
-alloy = { version = "1.0.24", features = ["full"] }
+# `json-rpc` is only needed so unit tests can construct `ErrorPayload`; alloy-json-rpc
+# is already pulled in via alloy-provider, so this does not change the prod dependency set.
+alloy = { version = "1.0.24", features = ["full", "json-rpc"] }
 serde_json = "1"
 json-patch = "4.0"
 strum = { version = "0.27", default-features = false, features = ["derive"] }
@@ -57,20 +61,23 @@ apalis-redis = { version = "0.7" }
 apalis-cron = { version = "0.7" }
 redis = { version = "0.32", features = ["aio", "connection-manager", "tokio-comp"] }
 deadpool-redis = { version = "0.22", features = ["rt_tokio_1"] }
-tokio = { version = "1.43", features = ["sync", "io-util", "time"] }
+tokio = { version = "1.43", features = ["sync", "io-util", "time", "rt-multi-thread", "signal", "net"] }
 rand = "0.9"
 parking_lot = "0.12"
 tower = "0.5"
 oz-keystore = { version = "0.1.4"}
 hex = { version = "0.4"}
 bytes = { version = "1.9" }
-reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "zstd"] }
+# alloy-transport-http 1.7.4+ uses reqwest 0.13 with default features off; turn on
+# `http2` there so the HTTP/2 keep-alive settings in build_alloy_rpc_http_client compile.
+reqwest-http2 = { package = "reqwest", version = "0.13", default-features = false, features = ["http2"] }
 base64 = { version =  "0.22" }
 hmac = { version = "0.12" }
 sha2 = { version = "0.10" }
 sha3 = { version = "0.10" }
 dashmap = { version = "6.1" }
-scc = "2"
+scc = "3"
 crossbeam = { version = "0.8.4" }
 async-channel = "2.5"
 actix-governor = "0.8"
@@ -95,11 +102,40 @@ zeroize = "1.8"
 subtle = "2.6"
 aes-gcm = "0.10"
 ed25519-dalek = { version = "2.2", features = ["pkcs8"] }
-stellar-strkey = "0.0.14"
-soroban-rs = "0.2.6"
-jsonrpsee-core = "0.20.4"
+stellar-strkey = "1.0.0"
+stellar-xdr = { version = "30.0.0", features = ["std", "serde", "serde_json", "base64"] }
+stellar-rpc-client = "30.0.0"
+jsonrpsee-core = "0.26.0"
 p256 = { version = "0.13.2" }
 google-cloud-auth = "0.22.1"
+# GCP Pub/Sub queue backend. EXACT-pinned (transport deps must be pinned +
+# supply-chain reviewed). Isolated from `google-cloud-auth 0.22` above
+# (distinct `gcloud-*` crate names → no version conflict). The Cloud Monitoring
+# depth read uses the relayer's existing direct `reqwest` (0.12) + this crate's
+# `gcloud-auth` token source — no extra HTTP crate for the read itself. Note for
+# dependency audits: gcloud-pubsub pulls its own `reqwest` 0.13 transitively for
+# its gRPC/REST transport.
+gcloud-pubsub = "=1.7.1"
+gcloud-googleapis = { version = "=1.3.0", features = ["pubsub"] }
+# Already in the tree via gcloud-pubsub; promoted to a direct dep only to name
+# the `TokenSource` trait for the Cloud Monitoring depth read (no new supply-chain
+# surface). EXACT-pinned.
+token-source = "=1.0.0"
+# Already in the tree (0.23.46) transitively. Promoted to a direct dep only to
+# install a process-default CryptoProvider: both rustls providers (aws-lc-rs +
+# ring) are compiled in via the AWS SDK / Solana / gcloud trees, so rustls cannot
+# auto-select one, and gcloud-pubsub's TLS (which uses the process default) panics
+# on the first real-GCP connection without it. EXACT-pinned to the resolved
+# version; aws_lc_rs matches gcloud-pubsub's own provider.
+rustls = { version = "=0.23.46", features = ["aws_lc_rs"] }
+# RabbitMQ queue backend. EXACT-pinned (transport deps must be pinned +
+# supply-chain reviewed); lapin broke API between 4.0→4.1, so a loose
+# range is unsafe. The tokio/rustls features pin the crypto provider to
+# `rustls--aws_lc_rs`, matching the process-default CryptoProvider the Pub/Sub
+# backend installs (never enable `rustls--ring` — one provider only). No pooling
+# crate: the backend holds one connection with built-in auto-recovery and
+# multiplexes channels over it.
+lapin = { version = "=4.10.0", default-features = false, features = ["tokio", "rustls", "rustls--aws_lc_rs"] }
 http = { version = "1.3.1" }
 pem = { version = "3" }
 simple_asn1 = { version = "0.6" }
@@ -113,12 +149,18 @@ lru = "0.16"
 [dev-dependencies]
 cargo-llvm-cov = "0.6"
 ctor = "0.2"
+# Keep in lockstep with the Soroban client's `jsonrpsee-core` major/minor (ErrorObject
+# layout); a mismatch surfaces as confusing type errors in Stellar provider tests.
+jsonrpsee-types = "0.26.0"
 mockall = { version = "0.13" }
 mockito = "1.7.1"
 proptest = "1.6.0"
 rand = "0.9.0"
+redis = { version = "0.32", features = ["aio", "tokio-comp"] }
 tempfile = "3.2"
-serial_test = "3.2"
+serial_test = "3.5"
+tokio = { version = "1.43", features = ["test-util"] }
+zstd = "0.13"
 clap = { version = "4.5", features = ["derive"] }
 
 

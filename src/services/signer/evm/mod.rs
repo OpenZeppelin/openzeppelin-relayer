@@ -9,6 +9,7 @@
 //! EVM Signer (trait implementations)
 //!   ├── LocalSigner             - Encrypted JSON keystore (development/testing)
 //!   ├── AwsKmsSigner           - AWS Key Management Service
+//!   ├── AzureKeyVaultSigner    - Azure Key Vault
 //!   ├── GoogleCloudKmsSigner   - Google Cloud Key Management Service
 //!   ├── VaultSigner            - HashiCorp Vault KV2 backend
 //!   ├── TurnkeySigner          - Turnkey API backend
@@ -30,6 +31,7 @@
 //! - Input validation and error handling
 
 mod aws_kms_signer;
+mod azure_key_vault_signer;
 mod cdp_signer;
 mod google_cloud_kms_signer;
 mod local_signer;
@@ -37,6 +39,7 @@ mod turnkey_signer;
 pub(crate) mod utils;
 mod vault_signer;
 use aws_kms_signer::*;
+use azure_key_vault_signer::*;
 use cdp_signer::*;
 use google_cloud_kms_signer::*;
 use local_signer::*;
@@ -45,7 +48,10 @@ use turnkey_signer::*;
 use vault_signer::*;
 
 use async_trait::async_trait;
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    sync::{Arc, LazyLock, Mutex},
+};
 
 use crate::{
     domain::{
@@ -62,7 +68,8 @@ use crate::{
         signer::SignerFactoryError,
         turnkey::TurnkeyService,
         vault::{VaultConfig, VaultService, VaultServiceTrait},
-        AwsKmsService, CdpService, GoogleCloudKmsService, TurnkeyServiceTrait,
+        AwsKmsService, AzureKeyVaultService, CdpService, GoogleCloudKmsService,
+        TurnkeyServiceTrait,
     },
 };
 use eyre::Result;
@@ -281,6 +288,7 @@ pub enum EvmSigner {
     Turnkey(TurnkeySigner),
     Cdp(CdpSigner),
     AwsKms(AwsKmsSigner),
+    AzureKeyVault(AzureKeyVaultSigner),
     GoogleCloudKms(Box<GoogleCloudKmsSigner>),
 }
 
@@ -293,6 +301,7 @@ impl Signer for EvmSigner {
             Self::Turnkey(signer) => signer.address().await,
             Self::Cdp(signer) => signer.address().await,
             Self::AwsKms(signer) => signer.address().await,
+            Self::AzureKeyVault(signer) => signer.address().await,
             Self::GoogleCloudKms(signer) => signer.address().await,
         }
     }
@@ -307,6 +316,7 @@ impl Signer for EvmSigner {
             Self::Turnkey(signer) => signer.sign_transaction(transaction).await,
             Self::Cdp(signer) => signer.sign_transaction(transaction).await,
             Self::AwsKms(signer) => signer.sign_transaction(transaction).await,
+            Self::AzureKeyVault(signer) => signer.sign_transaction(transaction).await,
             Self::GoogleCloudKms(signer) => signer.sign_transaction(transaction).await,
         }
     }
@@ -321,6 +331,7 @@ impl DataSignerTrait for EvmSigner {
             Self::Turnkey(signer) => signer.sign_data(request).await,
             Self::Cdp(signer) => signer.sign_data(request).await,
             Self::AwsKms(signer) => signer.sign_data(request).await,
+            Self::AzureKeyVault(signer) => signer.sign_data(request).await,
             Self::GoogleCloudKms(signer) => signer.sign_data(request).await,
         }
     }
@@ -335,8 +346,27 @@ impl DataSignerTrait for EvmSigner {
             Self::Turnkey(signer) => signer.sign_typed_data(request).await,
             Self::Cdp(signer) => signer.sign_typed_data(request).await,
             Self::AwsKms(signer) => signer.sign_typed_data(request).await,
+            Self::AzureKeyVault(signer) => signer.sign_typed_data(request).await,
             Self::GoogleCloudKms(signer) => signer.sign_typed_data(request).await,
         }
+    }
+}
+
+/// Tells the operator that an Azure Key Vault signer was built but will refuse
+/// to operate. Logged once per signer in each process, because the signer is
+/// rebuilt for every transaction.
+fn warn_unusable_azure_signer(signer_id: &str, reason: &str) {
+    static WARNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+    let is_first = WARNED
+        .lock()
+        .is_ok_and(|mut warned| warned.insert(signer_id.to_string()));
+    if is_first {
+        tracing::warn!(
+            signer_id = %signer_id,
+            reason = %reason,
+            "Azure Key Vault signer configuration is invalid. The signer will refuse to operate."
+        );
     }
 }
 
@@ -373,6 +403,17 @@ impl EvmSignerFactory {
                     SignerFactoryError::CreationFailed(format!("AWS KMS service error: {e}"))
                 })?;
                 EvmSigner::AwsKms(AwsKmsSigner::new(aws_service))
+            }
+            SignerConfig::AzureKeyVault(config) => {
+                let azure_service = AzureKeyVaultService::new(config).map_err(|e| {
+                    SignerFactoryError::CreationFailed(format!(
+                        "Azure Key Vault service error: {e}"
+                    ))
+                })?;
+                if let Some(reason) = azure_service.config_error() {
+                    warn_unusable_azure_signer(&signer_model.id, reason);
+                }
+                EvmSigner::AzureKeyVault(AzureKeyVaultSigner::new(azure_service))
             }
             SignerConfig::VaultTransit(_) => {
                 return Err(SignerFactoryError::UnsupportedType("Vault Transit".into()));
@@ -482,6 +523,46 @@ mod tests {
             .unwrap();
 
         assert!(matches!(signer, EvmSigner::Vault(_)));
+    }
+
+    fn azure_signer_model(vault_url: &str) -> SignerDomainModel {
+        SignerDomainModel {
+            id: "test".to_string(),
+            config: SignerConfig::AzureKeyVault(crate::models::AzureKeyVaultSignerConfig {
+                auth_type: Some(crate::models::AzureKeyVaultAuthType::ManagedIdentity),
+                tenant_id: None,
+                client_id: None,
+                client_secret: None,
+                vault_url: SecretString::new(vault_url),
+                key_name: SecretString::new("test-key"),
+                key_version: None,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_evm_signer_azure_key_vault() {
+        let signer_model = azure_signer_model("https://example.vault.azure.net");
+
+        let signer = EvmSignerFactory::create_evm_signer(signer_model)
+            .await
+            .unwrap();
+
+        assert!(matches!(signer, EvmSigner::AzureKeyVault(_)));
+    }
+
+    #[tokio::test]
+    async fn test_create_evm_signer_azure_key_vault_with_non_azure_vault_url_is_unusable() {
+        // Signers loaded from storage skip request validation. Building one
+        // must not fail, because startup builds every stored relayer and a
+        // failure there stops the whole service. It must refuse to operate.
+        let signer_model = azure_signer_model("https://attacker.example");
+
+        let signer = EvmSignerFactory::create_evm_signer(signer_model)
+            .await
+            .unwrap();
+
+        assert!(signer.address().await.is_err());
     }
 
     #[tokio::test]

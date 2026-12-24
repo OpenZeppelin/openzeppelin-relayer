@@ -129,11 +129,12 @@ mod tests {
             signer::MockSigner,
         },
     };
-    use soroban_rs::stellar_rpc_client::SimulateTransactionResponse;
-    use soroban_rs::xdr::{self};
+    use stellar_rpc_client::SimulateTransactionResponse;
+    use stellar_xdr as xdr;
 
     fn create_test_transaction() -> TransactionRepoModel {
         TransactionRepoModel {
+            version: 0,
             id: "test-tx-1".to_string(),
             relayer_id: "test-relayer".to_string(),
             status: TransactionStatus::Pending,

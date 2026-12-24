@@ -14,11 +14,29 @@ use async_trait::async_trait;
 use eyre::Result;
 use itertools::Itertools;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, MutexGuard};
+
+#[cfg(test)]
+thread_local! {
+    static DISCARD_PATCH_REPLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the next patch on this thread apply twice with one token, as the
+/// Redis script retry does after a lost reply.
+#[cfg(test)]
+pub(crate) fn discard_next_patch_reply() {
+    DISCARD_PATCH_REPLY.with(|flag| flag.set(true));
+}
 
 #[derive(Debug)]
 pub struct InMemoryTransactionRepository {
     store: Mutex<HashMap<String, TransactionRepoModel>>,
+    /// Token of the latest patch per transaction (the Redis script stores it on the record).
+    /// Boxed to keep `TransactionRepositoryStorage` variants close in size.
+    write_tokens: Box<Mutex<HashMap<String, String>>>,
+    /// Idempotency records with their expiry time, keyed by `relayer_id:key`.
+    idempotency: Mutex<HashMap<String, (IdempotencyRecord, Instant)>>,
 }
 
 impl Clone for InMemoryTransactionRepository {
@@ -29,21 +47,97 @@ impl Clone for InMemoryTransactionRepository {
             .try_lock()
             .map(|guard| guard.clone())
             .unwrap_or_else(|_| HashMap::new());
+        let idempotency = self
+            .idempotency
+            .try_lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| HashMap::new());
+
+        let write_tokens = self
+            .write_tokens
+            .try_lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| HashMap::new());
 
         Self {
             store: Mutex::new(data),
+            write_tokens: Box::new(Mutex::new(write_tokens)),
+            idempotency: Mutex::new(idempotency),
         }
     }
 }
 
 impl InMemoryTransactionRepository {
-    pub fn new() -> Self {
-        Self {
-            store: Mutex::new(HashMap::new()),
+    async fn apply_patch(
+        &self,
+        tx_id: String,
+        update: TransactionUpdateRequest,
+        expected_version: Option<u64>,
+    ) -> Result<TransactionRepoModel, RepositoryError> {
+        let token = uuid::Uuid::new_v4().to_string();
+        #[cfg(test)]
+        if DISCARD_PATCH_REPLY.with(|flag| flag.replace(false)) {
+            let _ = self
+                .apply_patch_once(tx_id.clone(), update.clone(), expected_version, &token)
+                .await;
+        }
+        self.apply_patch_once(tx_id, update, expected_version, &token)
+            .await
+    }
+
+    async fn apply_patch_once(
+        &self,
+        tx_id: String,
+        update: TransactionUpdateRequest,
+        expected_version: Option<u64>,
+        token: &str,
+    ) -> Result<TransactionRepoModel, RepositoryError> {
+        let mut store = Self::acquire_lock(&self.store).await?;
+        let mut write_tokens = Self::acquire_lock(&self.write_tokens).await?;
+
+        if let Some(tx) = store.get_mut(&tx_id) {
+            if expected_version.is_some_and(|v| v != tx.version) {
+                // A retry after a lost reply finds its own write as the latest one.
+                if write_tokens.get(&tx_id).is_some_and(|t| t == token) {
+                    return Ok(tx.clone());
+                }
+                return Err(RepositoryError::ConcurrentUpdateConflict(tx_id));
+            }
+            if crate::domain::is_final_state(&tx.status) && update.status.is_some() {
+                return Ok(tx.clone());
+            }
+            write_tokens.insert(tx_id.clone(), token.to_string());
+            tx.version += 1;
+            // Apply partial updates using the model's business logic
+            tx.apply_partial_update(update);
+            Ok(tx.clone())
+        } else {
+            Err(RepositoryError::NotFound(format!(
+                "Transaction with ID {tx_id} not found"
+            )))
         }
     }
 
-    async fn acquire_lock<T>(lock: &Mutex<T>) -> Result<MutexGuard<T>, RepositoryError> {
+    pub fn new() -> Self {
+        Self {
+            store: Mutex::new(HashMap::new()),
+            write_tokens: Box::new(Mutex::new(HashMap::new())),
+            idempotency: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Builds the in-memory idempotency map key, scoped per relayer.
+    fn idempotency_map_key(relayer_id: &str, key: &str) -> String {
+        format!("{relayer_id}:{key}")
+    }
+
+    /// Drops expired idempotency records, matching the Redis TTL behavior.
+    fn purge_expired_idempotency(map: &mut HashMap<String, (IdempotencyRecord, Instant)>) {
+        let now = Instant::now();
+        map.retain(|_, (_, expires_at)| *expires_at > now);
+    }
+
+    async fn acquire_lock<T>(lock: &Mutex<T>) -> Result<MutexGuard<'_, T>, RepositoryError> {
         Ok(lock.lock().await)
     }
 
@@ -299,6 +393,65 @@ impl TransactionRepository for InMemoryTransactionRepository {
         })
     }
 
+    async fn find_by_status_paginated_filtered(
+        &self,
+        relayer_id: &str,
+        statuses: &[TransactionStatus],
+        query: PaginationQuery,
+        oldest_first: bool,
+        exclude_canceled: bool,
+    ) -> Result<PaginatedResult<TransactionRepoModel>, RepositoryError> {
+        if !exclude_canceled {
+            return self
+                .find_by_status_paginated(relayer_id, statuses, query, oldest_first)
+                .await;
+        }
+
+        let store = Self::acquire_lock(&self.store).await?;
+
+        // Drop cancelled-in-progress transactions BEFORE counting/paginating so the
+        // page and total stay consistent.
+        let filtered: Vec<TransactionRepoModel> = store
+            .values()
+            .filter(|tx| {
+                tx.relayer_id == relayer_id
+                    && statuses.contains(&tx.status)
+                    && tx.is_canceled != Some(true)
+            })
+            .cloned()
+            .collect();
+
+        let total = filtered.len() as u64;
+        let start = ((query.page.saturating_sub(1)) * query.per_page) as usize;
+
+        let items: Vec<TransactionRepoModel> = if oldest_first {
+            filtered
+                .into_iter()
+                .sorted_by(|a, b| {
+                    let (a_key, _) = Self::get_sort_key(a);
+                    let (b_key, _) = Self::get_sort_key(b);
+                    a_key.cmp(b_key).then_with(|| a.id.cmp(&b.id))
+                })
+                .skip(start)
+                .take(query.per_page as usize)
+                .collect()
+        } else {
+            filtered
+                .into_iter()
+                .sorted_by(Self::compare_for_sort)
+                .skip(start)
+                .take(query.per_page as usize)
+                .collect()
+        };
+
+        Ok(PaginatedResult {
+            items,
+            total,
+            page: query.page,
+            per_page: query.per_page,
+        })
+    }
+
     async fn find_by_nonce(
         &self,
         relayer_id: &str,
@@ -320,6 +473,28 @@ impl TransactionRepository for InMemoryTransactionRepository {
         Ok(filtered.into_iter().next())
     }
 
+    async fn find_by_nonce_on_primary(
+        &self,
+        relayer_id: &str,
+        nonce: u64,
+    ) -> Result<Option<TransactionRepoModel>, RepositoryError> {
+        self.find_by_nonce(relayer_id, nonce).await
+    }
+
+    async fn get_nonce_occupancy(
+        &self,
+        relayer_id: &str,
+        from_nonce: u64,
+        to_nonce: u64,
+    ) -> Result<Vec<(u64, Option<TransactionStatus>)>, RepositoryError> {
+        let mut results = Vec::new();
+        for nonce in from_nonce..to_nonce {
+            let tx = self.find_by_nonce(relayer_id, nonce).await?;
+            results.push((nonce, tx.map(|t| t.status)));
+        }
+        Ok(results)
+    }
+
     async fn update_status(
         &self,
         tx_id: String,
@@ -337,17 +512,17 @@ impl TransactionRepository for InMemoryTransactionRepository {
         tx_id: String,
         update: TransactionUpdateRequest,
     ) -> Result<TransactionRepoModel, RepositoryError> {
-        let mut store = Self::acquire_lock(&self.store).await?;
+        self.apply_patch(tx_id, update, None).await
+    }
 
-        if let Some(tx) = store.get_mut(&tx_id) {
-            // Apply partial updates using the model's business logic
-            tx.apply_partial_update(update);
-            Ok(tx.clone())
-        } else {
-            Err(RepositoryError::NotFound(format!(
-                "Transaction with ID {tx_id} not found"
-            )))
-        }
+    async fn partial_update_if_version(
+        &self,
+        tx_id: String,
+        expected_version: u64,
+        update: TransactionUpdateRequest,
+    ) -> Result<TransactionRepoModel, RepositoryError> {
+        self.apply_patch(tx_id, update, Some(expected_version))
+            .await
     }
 
     async fn update_network_data(
@@ -519,6 +694,57 @@ impl TransactionRepository for InMemoryTransactionRepository {
         let ids: Vec<String> = requests.into_iter().map(|r| r.id).collect();
         self.delete_by_ids(ids).await
     }
+
+    async fn reserve_idempotency_key(
+        &self,
+        relayer_id: &str,
+        key: &str,
+        record: &IdempotencyRecord,
+        ttl_seconds: u64,
+    ) -> Result<bool, RepositoryError> {
+        let mut idempotency = Self::acquire_lock(&self.idempotency).await?;
+        Self::purge_expired_idempotency(&mut idempotency);
+        let map_key = Self::idempotency_map_key(relayer_id, key);
+        if idempotency.contains_key(&map_key) {
+            return Ok(false);
+        }
+        let expires_at = Instant::now() + Duration::from_secs(ttl_seconds);
+        idempotency.insert(map_key, (record.clone(), expires_at));
+        Ok(true)
+    }
+
+    async fn get_idempotency_record(
+        &self,
+        relayer_id: &str,
+        key: &str,
+    ) -> Result<Option<IdempotencyRecord>, RepositoryError> {
+        let mut idempotency = Self::acquire_lock(&self.idempotency).await?;
+        Self::purge_expired_idempotency(&mut idempotency);
+        Ok(idempotency
+            .get(&Self::idempotency_map_key(relayer_id, key))
+            .map(|(record, _)| record.clone()))
+    }
+
+    async fn release_idempotency_key_if_unused(
+        &self,
+        relayer_id: &str,
+        key: &str,
+        tx_id: &str,
+    ) -> Result<bool, RepositoryError> {
+        // Lock order: transaction store first, then idempotency map.
+        let store = Self::acquire_lock(&self.store).await?;
+        if store.contains_key(tx_id) {
+            return Ok(false);
+        }
+        let mut idempotency = Self::acquire_lock(&self.idempotency).await?;
+        let map_key = Self::idempotency_map_key(relayer_id, key);
+        // Delete only this request's reservation, never a newer one.
+        let owned = matches!(idempotency.get(&map_key), Some((record, _)) if record.tx_id == tx_id);
+        if owned {
+            idempotency.remove(&map_key);
+        }
+        Ok(owned)
+    }
 }
 
 impl Default for InMemoryTransactionRepository {
@@ -545,6 +771,7 @@ mod tests {
     // Helper function to create test transactions
     fn create_test_transaction(id: &str) -> TransactionRepoModel {
         TransactionRepoModel {
+            version: 0,
             id: id.to_string(),
             relayer_id: "relayer-1".to_string(),
             status: TransactionStatus::Pending,
@@ -581,6 +808,7 @@ mod tests {
 
     fn create_test_transaction_pending_state(id: &str) -> TransactionRepoModel {
         TransactionRepoModel {
+            version: 0,
             id: id.to_string(),
             relayer_id: "relayer-1".to_string(),
             status: TransactionStatus::Pending,
@@ -637,6 +865,21 @@ mod tests {
                 assert_eq!(stored_data.hash, tx_data.hash);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_get_by_id_on_primary_uses_default_repository_read() {
+        let repo = InMemoryTransactionRepository::new();
+        let tx = create_test_transaction("test-primary-read");
+
+        repo.create(tx.clone()).await.unwrap();
+        let stored = repo
+            .get_by_id_on_primary("test-primary-read".to_string())
+            .await
+            .unwrap();
+
+        assert_eq!(stored.id, tx.id);
+        assert_eq!(stored.relayer_id, tx.relayer_id);
     }
 
     #[tokio::test]
@@ -818,8 +1061,8 @@ mod tests {
             .await
             .unwrap();
 
-        // Verify the status was updated
-        assert_eq!(updated.status, TransactionStatus::Failed);
+        // Final states cannot be overwritten.
+        assert_eq!(updated.status, TransactionStatus::Confirmed);
 
         // Verify updating a non-existent transaction
         let result = repo
@@ -921,6 +1164,53 @@ mod tests {
         // Test finding transaction that doesn't exist
         let result = repo.find_by_nonce("relayer-1", 99).await.unwrap();
         assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_get_nonce_occupancy_mixed_slots() {
+        let repo = InMemoryTransactionRepository::new();
+
+        // nonce 1 → Pending (active), nonce 2 → Failed (gap), nonce 3 → empty
+        let tx1 = create_test_transaction("tx-1"); // nonce=1, status=Pending
+        repo.create(tx1).await.unwrap();
+
+        let mut tx2 = create_test_transaction("tx-2");
+        tx2.status = TransactionStatus::Failed;
+        if let NetworkTransactionData::Evm(ref mut data) = tx2.network_data {
+            data.nonce = Some(2);
+        }
+        repo.create(tx2).await.unwrap();
+
+        let result = repo.get_nonce_occupancy("relayer-1", 1, 4).await.unwrap();
+
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0], (1, Some(TransactionStatus::Pending)));
+        assert_eq!(result[1], (2, Some(TransactionStatus::Failed)));
+        assert_eq!(result[2], (3, None));
+    }
+
+    #[tokio::test]
+    async fn test_get_nonce_occupancy_empty_range() {
+        let repo = InMemoryTransactionRepository::new();
+
+        // from >= to → empty result
+        let result = repo.get_nonce_occupancy("relayer-1", 5, 5).await.unwrap();
+        assert!(result.is_empty());
+
+        let result = repo.get_nonce_occupancy("relayer-1", 10, 5).await.unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_get_nonce_occupancy_wrong_relayer() {
+        let repo = InMemoryTransactionRepository::new();
+
+        let tx1 = create_test_transaction("tx-1"); // relayer-1, nonce=1
+        repo.create(tx1).await.unwrap();
+
+        // Different relayer should see empty slots
+        let result = repo.get_nonce_occupancy("relayer-999", 1, 2).await.unwrap();
+        assert_eq!(result, vec![(1, None)]);
     }
 
     #[tokio::test]
@@ -1334,6 +1624,94 @@ mod tests {
 
         assert_eq!(result.total, 0);
         assert_eq!(result.items.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_find_by_status_paginated_filtered_excludes_canceled() {
+        let repo = InMemoryTransactionRepository::new();
+
+        let make = |id: &str, ts: &str, is_canceled: Option<bool>| -> TransactionRepoModel {
+            let mut tx = create_test_transaction_pending_state(id);
+            tx.created_at = ts.to_string();
+            tx.status = TransactionStatus::Submitted;
+            tx.is_canceled = is_canceled;
+            tx
+        };
+
+        // 3 normal Submitted txs and 1 cancelled-in-progress (still Submitted) in the middle.
+        repo.create(make("tx1", "2025-01-27T11:00:00.000000+00:00", None))
+            .await
+            .unwrap();
+        repo.create(make("tx2", "2025-01-27T12:00:00.000000+00:00", Some(true)))
+            .await
+            .unwrap();
+        repo.create(make("tx3", "2025-01-27T13:00:00.000000+00:00", Some(false)))
+            .await
+            .unwrap();
+        repo.create(make("tx4", "2025-01-27T14:00:00.000000+00:00", None))
+            .await
+            .unwrap();
+
+        let statuses = [TransactionStatus::Submitted];
+        let query = PaginationQuery {
+            page: 1,
+            per_page: 10,
+        };
+
+        // exclude_canceled = false → all 4 returned (unchanged behaviour).
+        let all = repo
+            .find_by_status_paginated_filtered("relayer-1", &statuses, query.clone(), false, false)
+            .await
+            .unwrap();
+        assert_eq!(all.total, 4);
+        assert_eq!(all.items.len(), 4);
+
+        // exclude_canceled = true → the cancelled tx is dropped BEFORE counting, so total
+        // and items are both consistent (no short/empty page, no over-counted total).
+        let filtered = repo
+            .find_by_status_paginated_filtered("relayer-1", &statuses, query, false, true)
+            .await
+            .unwrap();
+        assert_eq!(filtered.total, 3, "total must reflect the filtered set");
+        assert_eq!(filtered.items.len(), 3);
+        let ids: Vec<&str> = filtered.items.iter().map(|t| t.id.as_str()).collect();
+        assert!(
+            !ids.contains(&"tx2"),
+            "cancelled tx must be excluded, got {ids:?}"
+        );
+
+        // Pagination stays consistent across pages: 2 per page → page 1 has 2, page 2 has 1,
+        // and tx2 never appears, with no empty intermediate page.
+        let p1 = repo
+            .find_by_status_paginated_filtered(
+                "relayer-1",
+                &statuses,
+                PaginationQuery {
+                    page: 1,
+                    per_page: 2,
+                },
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(p1.total, 3);
+        assert_eq!(p1.items.len(), 2);
+        let p2 = repo
+            .find_by_status_paginated_filtered(
+                "relayer-1",
+                &statuses,
+                PaginationQuery {
+                    page: 2,
+                    per_page: 2,
+                },
+                false,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(p2.total, 3);
+        assert_eq!(p2.items.len(), 1);
     }
 
     #[tokio::test]
@@ -1832,8 +2210,9 @@ mod tests {
             "delete_at should not change on subsequent final status updates"
         );
 
-        // Status should be updated
-        assert_eq!(updated2.status, TransactionStatus::Failed);
+        // A refused final-status patch preserves both status and version.
+        assert_eq!(updated2.status, TransactionStatus::Confirmed);
+        assert_eq!(updated2.version, updated1.version);
 
         // Cleanup
         env::remove_var("TRANSACTION_EXPIRATION_HOURS");
@@ -2139,6 +2518,10 @@ mod tests {
             total_failures: 10,
             insufficient_fee_retries: 0,
             try_again_later_retries: 0,
+            nonce_too_high_retries: 0,
+            nonce_used_seen_at_block: None,
+            nonce_used_seen_at: None,
+            accepted_sends: 0,
         });
         repo.create(tx).await.unwrap();
 
@@ -2160,6 +2543,110 @@ mod tests {
             .await;
 
         assert!(matches!(result, Err(RepositoryError::NotFound(_))));
+    }
+
+    // ── metadata patches keep breaker counters ──────────────────────
+
+    fn breaker_meta(consecutive: u32, total: u32) -> crate::models::TransactionMetadata {
+        crate::models::TransactionMetadata {
+            consecutive_failures: consecutive,
+            total_failures: total,
+            ..Default::default()
+        }
+    }
+
+    /// A reset lands between a sender's snapshot and its metadata patch: the
+    /// patch must not restore the old consecutive count.
+    #[tokio::test]
+    async fn test_metadata_patch_keeps_reset_counter() {
+        let repo = InMemoryTransactionRepository::new();
+        let mut tx = create_test_transaction_pending_state("tx-breaker-reset");
+        tx.metadata = Some(breaker_meta(24, 40));
+        repo.create(tx).await.unwrap();
+        let snapshot = repo
+            .get_by_id("tx-breaker-reset".to_string())
+            .await
+            .unwrap();
+
+        repo.reset_status_check_consecutive_failures("tx-breaker-reset".to_string())
+            .await
+            .unwrap();
+
+        let mut meta = snapshot.metadata.clone().unwrap();
+        meta.nonce_too_high_retries = 3;
+        let updated = repo
+            .partial_update_if_version(
+                "tx-breaker-reset".to_string(),
+                snapshot.version,
+                TransactionUpdateRequest {
+                    metadata: Some(meta),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let meta = updated.metadata.unwrap();
+        assert_eq!(meta.consecutive_failures, 0);
+        assert_eq!(meta.total_failures, 40);
+        assert_eq!(meta.nonce_too_high_retries, 3);
+    }
+
+    /// An increment between snapshot and patch survives the patch.
+    #[tokio::test]
+    async fn test_metadata_patch_keeps_incremented_counters() {
+        let repo = InMemoryTransactionRepository::new();
+        let mut tx = create_test_transaction_pending_state("tx-breaker-inc");
+        tx.metadata = Some(breaker_meta(24, 40));
+        repo.create(tx).await.unwrap();
+        let snapshot = repo.get_by_id("tx-breaker-inc".to_string()).await.unwrap();
+
+        repo.increment_status_check_failures("tx-breaker-inc".to_string())
+            .await
+            .unwrap();
+
+        let updated = repo
+            .partial_update_if_version(
+                "tx-breaker-inc".to_string(),
+                snapshot.version,
+                TransactionUpdateRequest {
+                    metadata: snapshot.metadata.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let meta = updated.metadata.unwrap();
+        assert_eq!(meta.consecutive_failures, 25);
+        assert_eq!(meta.total_failures, 41);
+    }
+
+    /// A record with no stored metadata keeps zero counters whatever the
+    /// patch carries.
+    #[tokio::test]
+    async fn test_metadata_patch_on_record_without_metadata() {
+        let repo = InMemoryTransactionRepository::new();
+        let tx = create_test_transaction_pending_state("tx-breaker-none");
+        repo.create(tx).await.unwrap();
+
+        let mut meta = breaker_meta(7, 9);
+        meta.nonce_too_high_retries = 2;
+        let updated = repo
+            .partial_update(
+                "tx-breaker-none".to_string(),
+                TransactionUpdateRequest {
+                    metadata: Some(meta),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let meta = updated.metadata.unwrap();
+        assert_eq!(meta.consecutive_failures, 0);
+        assert_eq!(meta.total_failures, 0);
+        assert_eq!(meta.nonce_too_high_retries, 2);
     }
 
     // ── record_stellar_insufficient_fee_retry ───────────────────────
@@ -2332,5 +2819,271 @@ mod tests {
             .await;
 
         assert!(matches!(result, Err(RepositoryError::NotFound(_))));
+    }
+
+    fn test_idempotency_record(fingerprint: &str, tx_id: &str) -> IdempotencyRecord {
+        IdempotencyRecord {
+            fingerprint: fingerprint.to_string(),
+            tx_id: tx_id.to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reserve_idempotency_key_returns_true_then_false() {
+        let repo = InMemoryTransactionRepository::new();
+        let record = test_idempotency_record("fp-1", "tx-1");
+
+        assert!(repo
+            .reserve_idempotency_key("relayer-1", "key-1", &record, 3600)
+            .await
+            .unwrap());
+        assert!(!repo
+            .reserve_idempotency_key("relayer-1", "key-1", &record, 3600)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_get_idempotency_record() {
+        let repo = InMemoryTransactionRepository::new();
+        let record = test_idempotency_record("fp-1", "tx-1");
+
+        assert!(repo
+            .get_idempotency_record("relayer-1", "key-1")
+            .await
+            .unwrap()
+            .is_none());
+
+        repo.reserve_idempotency_key("relayer-1", "key-1", &record, 3600)
+            .await
+            .unwrap();
+
+        let stored = repo
+            .get_idempotency_record("relayer-1", "key-1")
+            .await
+            .unwrap();
+        assert_eq!(stored, Some(record));
+    }
+
+    #[tokio::test]
+    async fn test_idempotency_record_expires_after_ttl() {
+        let repo = InMemoryTransactionRepository::new();
+        let record = test_idempotency_record("fp-1", "tx-1");
+
+        repo.reserve_idempotency_key("relayer-1", "key-1", &record, 0)
+            .await
+            .unwrap();
+
+        assert!(repo
+            .get_idempotency_record("relayer-1", "key-1")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(repo
+            .reserve_idempotency_key("relayer-1", "key-1", &record, 3600)
+            .await
+            .unwrap());
+        assert_eq!(repo.idempotency.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_release_idempotency_key_if_unused_deletes_when_tx_absent() {
+        let repo = InMemoryTransactionRepository::new();
+        let record = test_idempotency_record("fp-1", "tx-1");
+
+        repo.reserve_idempotency_key("relayer-1", "key-1", &record, 3600)
+            .await
+            .unwrap();
+
+        assert!(repo
+            .release_idempotency_key_if_unused("relayer-1", "key-1", "tx-1")
+            .await
+            .unwrap());
+        assert!(repo
+            .reserve_idempotency_key("relayer-1", "key-1", &record, 3600)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_release_idempotency_key_if_unused_keeps_other_reservation() {
+        let repo = InMemoryTransactionRepository::new();
+        let record = test_idempotency_record("fp-1", "tx-new");
+
+        repo.reserve_idempotency_key("relayer-1", "key-1", &record, 3600)
+            .await
+            .unwrap();
+
+        assert!(!repo
+            .release_idempotency_key_if_unused("relayer-1", "key-1", "tx-old")
+            .await
+            .unwrap());
+        assert_eq!(
+            repo.get_idempotency_record("relayer-1", "key-1")
+                .await
+                .unwrap(),
+            Some(record)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_release_idempotency_key_if_unused_keeps_key_when_tx_stored() {
+        let repo = InMemoryTransactionRepository::new();
+        let tx = create_test_transaction("tx-1");
+        let relayer_id = tx.relayer_id.clone();
+        let record = test_idempotency_record("fp-1", "tx-1");
+
+        repo.reserve_idempotency_key(&relayer_id, "key-1", &record, 3600)
+            .await
+            .unwrap();
+        repo.create(tx).await.unwrap();
+
+        assert!(!repo
+            .release_idempotency_key_if_unused(&relayer_id, "key-1", "tx-1")
+            .await
+            .unwrap());
+        assert!(repo
+            .get_idempotency_record(&relayer_id, "key-1")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn test_idempotency_keys_are_scoped_per_relayer() {
+        let repo = InMemoryTransactionRepository::new();
+
+        assert!(repo
+            .reserve_idempotency_key(
+                "relayer-1",
+                "shared-key",
+                &test_idempotency_record("fp-1", "tx-1"),
+                3600
+            )
+            .await
+            .unwrap());
+        assert!(repo
+            .reserve_idempotency_key(
+                "relayer-2",
+                "shared-key",
+                &test_idempotency_record("fp-2", "tx-2"),
+                3600
+            )
+            .await
+            .unwrap());
+
+        let record_1 = repo
+            .get_idempotency_record("relayer-1", "shared-key")
+            .await
+            .unwrap()
+            .unwrap();
+        let record_2 = repo
+            .get_idempotency_record("relayer-2", "shared-key")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record_1.fingerprint, "fp-1");
+        assert_eq!(record_2.fingerprint, "fp-2");
+    }
+
+    #[tokio::test]
+
+    async fn version_guard_rejects_stale_patch() {
+        let repo = InMemoryTransactionRepository::new();
+        let tx = repo
+            .create(create_test_transaction("version-conflict"))
+            .await
+            .unwrap();
+        let patch = TransactionUpdateRequest {
+            status_reason: Some("winner".into()),
+            ..Default::default()
+        };
+        let winner = repo
+            .partial_update_if_version(tx.id.clone(), 0, patch)
+            .await
+            .unwrap();
+        assert_eq!(winner.version, 1);
+        let result = repo
+            .partial_update_if_version(
+                tx.id.clone(),
+                0,
+                TransactionUpdateRequest {
+                    status: Some(TransactionStatus::Failed),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(RepositoryError::ConcurrentUpdateConflict(_))
+        ));
+        let stored = repo.get_by_id(tx.id).await.unwrap();
+        assert_eq!(stored.status, tx.status);
+        assert_eq!(stored.status_reason.as_deref(), Some("winner"));
+        assert_eq!(stored.version, 1);
+    }
+
+    #[tokio::test]
+
+    async fn plain_patch_increments_version() {
+        let repo = InMemoryTransactionRepository::new();
+        let tx = repo
+            .create(create_test_transaction("version-plain"))
+            .await
+            .unwrap();
+        let updated = repo
+            .partial_update(tx.id, TransactionUpdateRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(updated.version, 1);
+    }
+
+    #[tokio::test]
+
+    async fn failure_counters_preserve_version() {
+        let repo = InMemoryTransactionRepository::new();
+        let tx = repo
+            .create(create_test_transaction("version-counters"))
+            .await
+            .unwrap();
+        let tx = repo
+            .partial_update(tx.id, TransactionUpdateRequest::default())
+            .await
+            .unwrap();
+        repo.increment_status_check_failures(tx.id.clone())
+            .await
+            .unwrap();
+        let counted = repo.get_by_id(tx.id.clone()).await.unwrap();
+        assert_eq!(counted.version, tx.version);
+        assert_eq!(counted.metadata.unwrap().consecutive_failures, 1);
+        repo.reset_status_check_consecutive_failures(tx.id.clone())
+            .await
+            .unwrap();
+        let reset = repo.get_by_id(tx.id).await.unwrap();
+        assert_eq!(reset.version, tx.version);
+        assert_eq!(reset.metadata.unwrap().consecutive_failures, 0);
+    }
+
+    #[tokio::test]
+
+    async fn version_guard_preserves_final_status() {
+        let repo = InMemoryTransactionRepository::new();
+        let mut tx = create_test_transaction("version-final");
+        tx.status = TransactionStatus::Failed;
+        let tx = repo.create(tx).await.unwrap();
+        let updated = repo
+            .partial_update_if_version(
+                tx.id,
+                0,
+                TransactionUpdateRequest {
+                    status: Some(TransactionStatus::Sent),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.status, TransactionStatus::Failed);
+        assert_eq!(updated.version, 0);
     }
 }

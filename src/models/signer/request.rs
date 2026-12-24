@@ -10,10 +10,10 @@
 //! all input is properly validated before reaching the core business logic.
 
 use crate::models::{
-    ApiError, AwsKmsSignerConfig, CdpSignerConfig, GoogleCloudKmsSignerConfig,
-    GoogleCloudKmsSignerKeyConfig, GoogleCloudKmsSignerServiceAccountConfig, LocalSignerConfig,
-    SecretString, Signer, SignerConfig, TurnkeySignerConfig, VaultSignerConfig,
-    VaultTransitSignerConfig,
+    ApiError, AwsKmsSignerConfig, AzureKeyVaultAuthType, AzureKeyVaultSignerConfig,
+    CdpSignerConfig, GoogleCloudKmsSignerConfig, GoogleCloudKmsSignerKeyConfig,
+    GoogleCloudKmsSignerServiceAccountConfig, LocalSignerConfig, SecretString, Signer,
+    SignerConfig, TurnkeySignerConfig, VaultSignerConfig, VaultTransitSignerConfig,
 };
 use secrets::SecretVec;
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,29 @@ pub struct LocalSignerRequestConfig {
 pub struct AwsKmsSignerRequestConfig {
     pub region: String,
     pub key_id: String,
+}
+
+/// Azure Key Vault signer configuration for API requests
+#[derive(Debug, Serialize, Deserialize, ToSchema, Zeroize)]
+#[serde(deny_unknown_fields)]
+pub struct AzureKeyVaultSignerRequestConfig {
+    pub auth_type: Option<AzureKeyVaultAuthType>,
+    /// Azure tenant ID: a GUID or a domain name. Required for `client_secret`
+    /// and `workload_identity`.
+    pub tenant_id: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    /// Not accepted: requests that set it are rejected. Workload identity reads
+    /// the token file path from the `AZURE_FEDERATED_TOKEN_FILE` environment
+    /// variable. Hidden from the OpenAPI schema so the published contract does
+    /// not advertise a field that is always rejected.
+    #[schema(ignore)]
+    pub federated_token_file: Option<String>,
+    /// Azure Key Vault URL in the form `https://<vault-name>.vault.azure.net`.
+    pub vault_url: String,
+    pub key_name: String,
+    #[schema(nullable = false)]
+    pub key_version: Option<String>,
 }
 
 /// Vault signer configuration for API requests
@@ -125,6 +148,7 @@ pub struct CdpSignerRequestConfig {
 pub enum SignerConfigRequest {
     Local(LocalSignerRequestConfig),
     AwsKms(AwsKmsSignerRequestConfig),
+    AzureKeyVault(AzureKeyVaultSignerRequestConfig),
     Vault(VaultSignerRequestConfig),
     VaultTransit(VaultTransitSignerRequestConfig),
     Turnkey(TurnkeySignerRequestConfig),
@@ -140,6 +164,8 @@ pub enum SignerTypeRequest {
     Local,
     #[serde(rename = "aws_kms")]
     AwsKms,
+    #[serde(rename = "azure_key_vault")]
+    AzureKeyVault,
     Vault,
     #[serde(rename = "vault_transit")]
     VaultTransit,
@@ -227,6 +253,34 @@ impl TryFrom<SignerConfigRequest> for SignerConfig {
                 region: Some(aws_config.region),
                 key_id: aws_config.key_id,
             }),
+            SignerConfigRequest::AzureKeyVault(azure_config) => {
+                // The token file path is set by the operator through the
+                // environment and never by signer configuration.
+                if azure_config.federated_token_file.is_some() {
+                    return Err(ApiError::BadRequest(
+                        "federated_token_file is not accepted. Workload identity reads the \
+                         token file path from the AZURE_FEDERATED_TOKEN_FILE environment \
+                         variable."
+                            .to_string(),
+                    ));
+                }
+
+                SignerConfig::AzureKeyVault(AzureKeyVaultSignerConfig {
+                    auth_type: azure_config.auth_type,
+                    tenant_id: azure_config
+                        .tenant_id
+                        .map(|value| SecretString::new(&value)),
+                    client_id: azure_config
+                        .client_id
+                        .map(|value| SecretString::new(&value)),
+                    client_secret: azure_config
+                        .client_secret
+                        .map(|value| SecretString::new(&value)),
+                    vault_url: SecretString::new(&azure_config.vault_url),
+                    key_name: SecretString::new(&azure_config.key_name),
+                    key_version: azure_config.key_version,
+                })
+            }
             SignerConfigRequest::Vault(vault_config) => SignerConfig::Vault(VaultSignerConfig {
                 address: vault_config.address,
                 namespace: vault_config.namespace,
@@ -290,6 +344,10 @@ impl TryFrom<SignerCreateRequest> for Signer {
             (&request.signer_type, &request.config),
             (SignerTypeRequest::Local, SignerConfigRequest::Local(_))
                 | (SignerTypeRequest::AwsKms, SignerConfigRequest::AwsKms(_))
+                | (
+                    SignerTypeRequest::AzureKeyVault,
+                    SignerConfigRequest::AzureKeyVault(_)
+                )
                 | (SignerTypeRequest::Vault, SignerConfigRequest::Vault(_))
                 | (
                     SignerTypeRequest::VaultTransit,
@@ -650,6 +708,44 @@ mod tests {
 
         let result = Signer::try_from(request);
         assert!(result.is_err());
+    }
+
+    fn azure_workload_identity_request(federated_token_file: Option<&str>) -> SignerCreateRequest {
+        SignerCreateRequest {
+            id: Some("azure-signer".to_string()),
+            signer_type: SignerTypeRequest::AzureKeyVault,
+            config: SignerConfigRequest::AzureKeyVault(AzureKeyVaultSignerRequestConfig {
+                auth_type: Some(AzureKeyVaultAuthType::WorkloadIdentity),
+                tenant_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
+                client_id: Some("client-id".to_string()),
+                client_secret: None,
+                federated_token_file: federated_token_file.map(str::to_string),
+                vault_url: "https://example.vault.azure.net".to_string(),
+                key_name: "test-key".to_string(),
+                key_version: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn test_azure_key_vault_request_rejects_federated_token_file() {
+        let request = azure_workload_identity_request(Some("/var/run/secrets/token"));
+
+        let result = Signer::try_from(request);
+
+        assert!(
+            matches!(&result, Err(ApiError::BadRequest(msg)) if msg.contains("federated_token_file")),
+            "expected BadRequest naming federated_token_file"
+        );
+    }
+
+    #[test]
+    fn test_valid_azure_key_vault_workload_identity_create_request() {
+        let request = azure_workload_identity_request(None);
+
+        let signer = Signer::try_from(request).unwrap();
+
+        assert!(matches!(signer.config, SignerConfig::AzureKeyVault(_)));
     }
 
     #[test]

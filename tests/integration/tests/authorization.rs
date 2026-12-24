@@ -38,20 +38,7 @@ fn test_server_config() -> ServerConfig {
         provider_failure_expiration_secs: 60,
         provider_failure_threshold: 3,
         provider_pause_duration_secs: 60,
-        rpc_allowed_hosts: vec![],
-        rpc_block_private_ips: false,
-        relayer_concurrency_limit: 100,
-        max_connections: 256,
-        connection_backlog: 511,
-        request_timeout_seconds: 30,
-        stellar_mainnet_fee_forwarder_address: None,
-        stellar_testnet_fee_forwarder_address: None,
-        stellar_mainnet_soroswap_router_address: None,
-        stellar_testnet_soroswap_router_address: None,
-        stellar_mainnet_soroswap_factory_address: None,
-        stellar_testnet_soroswap_factory_address: None,
-        stellar_mainnet_soroswap_native_wrapper_address: None,
-        stellar_testnet_soroswap_native_wrapper_address: None,
+        ..ServerConfig::from_env()
     }
 }
 

@@ -174,6 +174,8 @@ pub enum PluginMessage {
         relayer_id: String,
         method: crate::services::plugins::relayer_api::PluginMethod,
         payload: serde_json::Value,
+        #[serde(default)]
+        idempotency_key: Option<String>,
     },
     /// Host responds to an API request
     ApiResponse {
@@ -232,7 +234,7 @@ impl Drop for ExecutionGuard {
         // This prevents double-decrement: if a long-running execution is GC'd by the
         // stale entry cleanup task (which decrements the counter), and then the guard
         // drops later, we must NOT decrement again.
-        if self.registered && self.executions.remove(&self.execution_id).is_some() {
+        if self.registered && self.executions.remove_sync(&self.execution_id).is_some() {
             self.active_count.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -255,6 +257,33 @@ pub struct SharedSocketService {
     connection_semaphore: Arc<Semaphore>,
 }
 
+/// Handle to the multi-thread pipeline runtime. Set once at startup
+/// ([`set_pipeline_handle`]) so the shared socket service's background tasks
+/// (cleanup, listener, per-connection handlers) are spawned onto the pipeline
+/// runtime's worker threads instead of the actix System arbiter's single thread
+/// — the same single-thread saturation that caused the plugin-endpoint 504 storms.
+/// Falls back to `tokio::spawn` (the current runtime) when unset, e.g. in tests.
+static PIPELINE_HANDLE: std::sync::OnceLock<tokio::runtime::Handle> = std::sync::OnceLock::new();
+
+/// Register the pipeline runtime handle used to re-home socket service tasks.
+/// Idempotent: the first call wins (later calls are ignored).
+pub fn set_pipeline_handle(handle: tokio::runtime::Handle) {
+    let _ = PIPELINE_HANDLE.set(handle);
+}
+
+/// Spawn a future onto the pipeline runtime when its handle has been registered,
+/// otherwise onto the current runtime (`tokio::spawn`).
+fn spawn_on_pipeline<F>(fut: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match PIPELINE_HANDLE.get() {
+        Some(handle) => handle.spawn(fut),
+        None => tokio::spawn(fut),
+    }
+}
+
 impl SharedSocketService {
     /// Create a new shared socket service
     pub fn new(socket_path: &str) -> Result<Self, PluginError> {
@@ -274,7 +303,7 @@ impl SharedSocketService {
         let executions_clone = executions.clone();
         let active_count_clone = active_count.clone();
         let mut cleanup_shutdown_rx = shutdown_tx.subscribe();
-        tokio::spawn(async move {
+        spawn_on_pipeline(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
             loop {
                 tokio::select! {
@@ -288,7 +317,7 @@ impl SharedSocketService {
                 let now = Instant::now();
                 // scc::HashMap retain is lock-free per entry
                 let mut removed = 0usize;
-                executions_clone.retain(|_, ctx| {
+                executions_clone.retain_sync(|_, ctx| {
                     let keep = now.duration_since(ctx.created_at) < Duration::from_secs(300);
                     if !keep {
                         removed += 1;
@@ -341,7 +370,7 @@ impl SharedSocketService {
         };
 
         // scc::HashMap insert - returns Ok if new, Err if key existed (duplicate)
-        let registered = match self.executions.insert(execution_id.clone(), ctx) {
+        let registered = match self.executions.insert_sync(execution_id.clone(), ctx) {
             Ok(_) => {
                 self.active_count.fetch_add(1, Ordering::AcqRel);
                 true
@@ -404,7 +433,8 @@ impl SharedSocketService {
 
     /// Start the shared socket service
     /// This spawns a background task that listens for connections
-    /// Safe to call multiple times - will only start once per instance
+    /// Safe to call multiple times - idempotent while the listener is running;
+    /// a failed bind or abnormal listener exit resets state so a later call retries
     #[allow(clippy::type_complexity)]
     pub async fn start<J, RR, TR, NR, NFR, SR, TCR, PR, AKR>(
         self: Arc<Self>,
@@ -431,8 +461,17 @@ impl SharedSocketService {
         }
 
         // Create the listener and move it into the task
-        let listener = UnixListener::bind(&self.socket_path)
-            .map_err(|e| PluginError::SocketError(format!("Failed to bind listener: {e}")))?;
+        let listener = match UnixListener::bind(&self.socket_path) {
+            Ok(listener) => listener,
+            Err(e) => {
+                // Undo the `started` swap above, otherwise every future start()
+                // becomes a no-op and plugin executions are bricked until restart.
+                self.started.store(false, Ordering::Release);
+                return Err(PluginError::SocketError(format!(
+                    "Failed to bind listener: {e}"
+                )));
+            }
+        };
         let executions = self.executions.clone();
         let relayer_api = Arc::new(RelayerApi);
         let socket_path = self.socket_path.clone();
@@ -444,9 +483,15 @@ impl SharedSocketService {
             socket_path
         );
 
-        // Spawn the listener task
-        tokio::spawn(async move {
+        // Spawn the listener task onto the pipeline runtime. Weak so the task
+        // doesn't keep the service alive (its Drop sends the shutdown signal).
+        let service = Arc::downgrade(&self);
+        spawn_on_pipeline(async move {
             debug!("Shared socket service: listener task started");
+            // Bound consecutive accept() failures so a shutting-down runtime can never
+            // spin this loop (see the Err arm below).
+            const MAX_CONSECUTIVE_ACCEPT_ERRORS: u32 = 10;
+            let mut consecutive_accept_errors: u32 = 0;
             loop {
                 tokio::select! {
                     // Check for shutdown signal
@@ -460,6 +505,7 @@ impl SharedSocketService {
                     accept_result = listener.accept() => {
                         match accept_result {
                             Ok((stream, _)) => {
+                                consecutive_accept_errors = 0;
                                 // Try to acquire semaphore permit (no race condition!)
                                 match connection_semaphore.clone().try_acquire_owned() {
                                     Ok(permit) => {
@@ -469,7 +515,7 @@ impl SharedSocketService {
                                         let state_clone = Arc::clone(&state);
                                         let executions_clone = executions.clone();
 
-                                        tokio::spawn(async move {
+                                        spawn_on_pipeline(async move {
                                             // Permit held until task completes (auto-released on drop)
                                             let _permit = permit;
 
@@ -496,7 +542,30 @@ impl SharedSocketService {
                                 }
                             }
                             Err(e) => {
-                                warn!("Error accepting connection: {}", e);
+                                // If shutdown was requested, exit cleanly rather than
+                                // treating it as an accept failure.
+                                if *shutdown_rx.borrow() {
+                                    info!("Shared socket service: shutting down listener (accept interrupted)");
+                                    break;
+                                }
+                                consecutive_accept_errors += 1;
+                                warn!(
+                                    "Error accepting connection (attempt {}): {}",
+                                    consecutive_accept_errors, e
+                                );
+                                // Guard against a hot spin when accept() fails
+                                // persistently (e.g. the pipeline runtime is being torn
+                                // down out from under this loop): stop after a bounded
+                                // number of consecutive failures instead of logging
+                                // unboundedly.
+                                if consecutive_accept_errors >= MAX_CONSECUTIVE_ACCEPT_ERRORS {
+                                    warn!(
+                                        "Shared socket service: {} consecutive accept errors; stopping listener",
+                                        consecutive_accept_errors
+                                    );
+                                    break;
+                                }
+                                tokio::time::sleep(Duration::from_millis(20)).await;
                             }
                         }
                     }
@@ -505,6 +574,20 @@ impl SharedSocketService {
 
             // Cleanup on shutdown
             let _ = std::fs::remove_file(&socket_path);
+            // On a non-shutdown exit (e.g. persistent accept errors), reset the
+            // started flag — after the socket file is removed, so a concurrent
+            // start() can't race the bind against the stale file — allowing the
+            // listener to be rebuilt. Graceful shutdown leaves `started == true`
+            // so ensure_shared_socket_started() stays a no-op during teardown.
+            if !*shutdown_rx.borrow() {
+                if let Some(service) = service.upgrade() {
+                    service.started.store(false, Ordering::Release);
+                    warn!(
+                        "Shared socket service: listener stopped without shutdown signal; \
+                        it will be rebuilt on the next plugin execution"
+                    );
+                }
+            }
             info!("Shared socket service: listener stopped");
         });
 
@@ -616,7 +699,7 @@ impl SharedSocketService {
                         // Validate execution_id exists in registry and check if tracing is enabled
                         // scc::HashMap read() is lock-free
                         if let Some(has_traces) =
-                            executions.read(&execution_id, |_, ctx| ctx.traces_tx.is_some())
+                            executions.read_sync(&execution_id, |_, ctx| ctx.traces_tx.is_some())
                         {
                             traces_enabled = has_traces;
                         } else {
@@ -637,6 +720,7 @@ impl SharedSocketService {
                         relayer_id,
                         method,
                         payload,
+                        idempotency_key,
                     } => {
                         // Must be registered first
                         let exec_id = match &bound_execution_id {
@@ -654,6 +738,7 @@ impl SharedSocketService {
                             method,
                             payload,
                             http_request_id: Some(exec_id.clone()),
+                            idempotency_key,
                         };
 
                         // Handle the request
@@ -720,7 +805,7 @@ impl SharedSocketService {
                         // scc::HashMap read() is lock-free
                         if let Some(ref id) = candidate_id {
                             if let Some(has_traces) =
-                                executions.read(id, |_, ctx| ctx.traces_tx.is_some())
+                                executions.read_sync(id, |_, ctx| ctx.traces_tx.is_some())
                             {
                                 traces_enabled = has_traces;
                                 bound_execution_id = candidate_id;
@@ -756,7 +841,7 @@ impl SharedSocketService {
             if let Some(exec_id) = bound_execution_id {
                 // Get the sender from execution context (lock-free read)
                 let traces_tx = executions
-                    .read(&exec_id, |_, ctx| ctx.traces_tx.clone())
+                    .read_sync(&exec_id, |_, ctx| ctx.traces_tx.clone())
                     .flatten();
 
                 if let Some(tx) = traces_tx {
@@ -827,6 +912,19 @@ pub fn get_shared_socket_service() -> Result<Arc<SharedSocketService>, PluginErr
     }
 }
 
+/// Signal the global shared socket listener to stop, if it was ever started.
+///
+/// Must be called during graceful shutdown BEFORE the pipeline runtime (which hosts
+/// the accept loop) is torn down, so the loop breaks on its `watch` signal instead of
+/// spinning on `accept()` errors from a shutting-down tokio context. Uses
+/// `SHARED_SOCKET.get()` (not `get_or_init`) so it is a true no-op when the service was
+/// never initialized (i.e. no plugin ever executed).
+pub async fn shutdown_shared_socket_service() {
+    if let Some(Ok(service)) = SHARED_SOCKET.get() {
+        service.shutdown().await;
+    }
+}
+
 /// Ensure the shared socket service is started
 #[allow(clippy::type_complexity)]
 pub async fn ensure_shared_socket_started<J, RR, TR, NR, NFR, SR, TCR, PR, AKR>(
@@ -850,7 +948,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::mocks::mockutils::create_mock_app_state;
+    use crate::utils::mocks::mockutils::{
+        create_mock_app_state, create_mock_evm_transaction_request, create_mock_network,
+        create_mock_relayer, create_mock_signer,
+    };
     use actix_web::web;
     use tempfile::tempdir;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -896,6 +997,7 @@ mod tests {
             relayer_id: "relayer-1".to_string(),
             method: crate::services::plugins::relayer_api::PluginMethod::GetRelayerStatus,
             payload: serde_json::json!({}),
+            idempotency_key: None,
         };
         let req_json = serde_json::to_string(&api_request).unwrap() + "\n";
         client.write_all(req_json.as_bytes()).await.unwrap();
@@ -917,6 +1019,152 @@ mod tests {
 
         drop(reader);
         drop(_w);
+        service.shutdown().await;
+    }
+
+    #[test]
+    fn api_request_round_trips_idempotency_key() {
+        let msg = PluginMessage::ApiRequest {
+            request_id: "req-idem".into(),
+            relayer_id: "relayer-1".into(),
+            method: crate::services::plugins::relayer_api::PluginMethod::SendTransaction,
+            payload: serde_json::json!({ "to": "0x1" }),
+            idempotency_key: Some("aa:0xabc".into()),
+        };
+        let encoded = serde_json::to_value(&msg).unwrap();
+        assert_eq!(encoded["idempotency_key"], "aa:0xabc");
+        let decoded: PluginMessage = serde_json::from_value(encoded).unwrap();
+        match decoded {
+            PluginMessage::ApiRequest {
+                idempotency_key, ..
+            } => assert_eq!(idempotency_key.as_deref(), Some("aa:0xabc")),
+            other => panic!("expected ApiRequest, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_api_request_forwards_idempotency_key_to_handler() {
+        // Same env the relayer_api send tests set. Connection tasks are
+        // `tokio::spawn`ed (PIPELINE_HANDLE is unset here), so this is the
+        // runtime where `spawn_local` panics.
+        std::env::set_var("API_KEY", "7EF1CB7C-5003-4696-B384-C72AF8C3E15D"); // noboost
+        std::env::set_var("REDIS_URL", "redis://localhost:6379");
+        std::env::set_var("RPC_TIMEOUT_MS", "5000");
+
+        let temp_dir = tempdir().unwrap();
+        let socket_path = temp_dir.path().join("shared_idempotency.sock");
+
+        let service = Arc::new(SharedSocketService::new(socket_path.to_str().unwrap()).unwrap());
+        let state = create_mock_app_state(
+            None,
+            Some(vec![create_mock_relayer("test".to_string(), false)]),
+            Some(vec![create_mock_signer()]),
+            Some(vec![create_mock_network()]),
+            None,
+            None,
+        )
+        .await;
+
+        service
+            .clone()
+            .start(Arc::new(web::ThinData(state)))
+            .await
+            .unwrap();
+
+        let execution_id = "test-exec-idem".to_string();
+        let _guard = service.register_execution(execution_id.clone(), true).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let client = UnixStream::connect(socket_path.to_str().unwrap())
+            .await
+            .unwrap();
+        let (read_half, mut write_half) = tokio::io::split(client);
+        let mut reader = BufReader::new(read_half);
+
+        let register_msg = PluginMessage::Register {
+            execution_id: execution_id.clone(),
+        };
+        write_half
+            .write_all((serde_json::to_string(&register_msg).unwrap() + "\n").as_bytes())
+            .await
+            .unwrap();
+
+        // Same payload as handle_send_transaction_with_idempotency_key_returns_same_tx_on_replay.
+        // An empty payload fails validation before create_idempotent_detached and never spawns.
+        let payload = serde_json::json!(create_mock_evm_transaction_request());
+        let api_request = PluginMessage::ApiRequest {
+            request_id: "req-idem-1".to_string(),
+            relayer_id: "test".to_string(),
+            method: crate::services::plugins::relayer_api::PluginMethod::SendTransaction,
+            payload: payload.clone(),
+            idempotency_key: Some("k1".into()),
+        };
+        write_half
+            .write_all((serde_json::to_string(&api_request).unwrap() + "\n").as_bytes())
+            .await
+            .unwrap();
+        write_half.flush().await.unwrap();
+
+        let mut response_line = String::new();
+        reader.read_line(&mut response_line).await.unwrap();
+        let first_id = match serde_json::from_str::<PluginMessage>(&response_line).unwrap() {
+            PluginMessage::ApiResponse {
+                request_id,
+                result,
+                error,
+            } => {
+                assert_eq!(request_id, "req-idem-1");
+                assert!(error.is_none(), "send failed: {error:?}");
+                result
+                    .as_ref()
+                    .and_then(|v| v.get("id"))
+                    .and_then(|id| id.as_str())
+                    .expect("transaction id")
+                    .to_string()
+            }
+            other => panic!("Expected ApiResponse, got {other:?}"),
+        };
+        assert!(!first_id.is_empty());
+
+        let replay = PluginMessage::ApiRequest {
+            request_id: "req-idem-2".to_string(),
+            relayer_id: "test".to_string(),
+            method: crate::services::plugins::relayer_api::PluginMethod::SendTransaction,
+            payload,
+            idempotency_key: Some("k1".into()),
+        };
+        write_half
+            .write_all((serde_json::to_string(&replay).unwrap() + "\n").as_bytes())
+            .await
+            .unwrap();
+        write_half.flush().await.unwrap();
+
+        response_line.clear();
+        reader.read_line(&mut response_line).await.unwrap();
+        let second_id = match serde_json::from_str::<PluginMessage>(&response_line).unwrap() {
+            PluginMessage::ApiResponse {
+                request_id,
+                result,
+                error,
+            } => {
+                assert_eq!(request_id, "req-idem-2");
+                assert!(error.is_none(), "replay failed: {error:?}");
+                result
+                    .as_ref()
+                    .and_then(|v| v.get("id"))
+                    .and_then(|id| id.as_str())
+                    .expect("replay transaction id")
+                    .to_string()
+            }
+            other => panic!("Expected ApiResponse, got {other:?}"),
+        };
+        assert_eq!(
+            first_id, second_id,
+            "forwarded key must reuse the transaction"
+        );
+
+        drop(reader);
+        drop(write_half);
         service.shutdown().await;
     }
 
@@ -1005,6 +1253,7 @@ mod tests {
             method: crate::services::plugins::relayer_api::PluginMethod::GetRelayerStatus,
             payload: serde_json::json!({}),
             http_request_id: Some(execution_id.clone()),
+            idempotency_key: None,
         };
         let legacy_json = serde_json::to_string(&legacy_request).unwrap() + "\n";
         client.write_all(legacy_json.as_bytes()).await.unwrap();
@@ -1149,6 +1398,7 @@ mod tests {
             relayer_id: "relayer-1".to_string(),
             method: crate::services::plugins::relayer_api::PluginMethod::GetRelayerStatus,
             payload: serde_json::json!({}),
+            idempotency_key: None,
         };
         let req_json = serde_json::to_string(&api_request).unwrap() + "\n";
         client.write_all(req_json.as_bytes()).await.unwrap();
@@ -1384,6 +1634,7 @@ mod tests {
                 relayer_id: "relayer-1".to_string(),
                 method: crate::services::plugins::relayer_api::PluginMethod::GetRelayerStatus,
                 payload: serde_json::json!({}),
+                idempotency_key: None,
             };
             w.write_all((serde_json::to_string(&api_request).unwrap() + "\n").as_bytes())
                 .await
@@ -1553,35 +1804,39 @@ mod tests {
         service.shutdown().await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_stale_execution_cleanup() {
         let temp_dir = tempdir().unwrap();
         let socket_path = temp_dir.path().join("shared_stale_cleanup.sock");
 
-        let service = Arc::new(SharedSocketService::new(socket_path.to_str().unwrap()).unwrap());
+        let service = SharedSocketService::new(socket_path.to_str().unwrap()).unwrap();
 
-        // Register an execution manually with old timestamp
-        let execution_id = "stale-exec".to_string();
-        let (tx, _rx) = mpsc::channel(1);
-        // scc::HashMap insert
-        let _ = service.executions.insert(
-            execution_id.clone(),
-            ExecutionContext {
-                traces_tx: Some(tx),
-                created_at: Instant::now() - Duration::from_secs(400), // 6+ minutes old
-                bound_execution_id: execution_id.clone(),
-            },
-        );
+        // Let the cleanup task take its first tick, which fires immediately
+        tokio::time::sleep(Duration::from_secs(1)).await;
 
-        // Verify it's registered using scc's contains()
-        assert!(service.executions.contains(&execution_id));
+        let stale_id = "stale-exec".to_string();
+        let fresh_id = "fresh-exec".to_string();
+        for (id, age) in [(&stale_id, 400), (&fresh_id, 0)] {
+            let (tx, _rx) = mpsc::channel(1);
+            let _ = service.executions.insert_sync(
+                id.clone(),
+                ExecutionContext {
+                    traces_tx: Some(tx),
+                    created_at: Instant::now() - Duration::from_secs(age),
+                    bound_execution_id: id.clone(),
+                },
+            );
+        }
+        service.active_count.fetch_add(2, Ordering::AcqRel);
 
-        // Wait for cleanup task to run (it runs every 60 seconds, but we can't wait that long)
-        // Instead, we verify the cleanup logic by checking the code in new()
-        // The actual cleanup test would require mocking time or waiting 60+ seconds
+        // The next cleanup tick is 60 seconds after the first one
+        tokio::time::sleep(Duration::from_secs(60)).await;
 
-        // For this test, we just verify the logic exists and doesn't panic
-        drop(service);
+        assert!(!service.executions.contains_sync(&stale_id));
+        assert!(service.executions.contains_sync(&fresh_id));
+        assert_eq!(service.active_count.load(Ordering::Acquire), 1);
+
+        service.shutdown().await;
     }
 
     #[tokio::test]
@@ -1725,6 +1980,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_bind_failure_resets_started_flag() {
+        let temp_dir = tempdir().unwrap();
+        let socket_path = temp_dir.path().join("shared_bind_fail.sock");
+
+        let service = Arc::new(SharedSocketService::new(socket_path.to_str().unwrap()).unwrap());
+        let state = create_mock_app_state(None, None, None, None, None, None).await;
+        let thin = Arc::new(web::ThinData(state));
+
+        // Occupy the socket path with a plain file so UnixListener::bind fails.
+        std::fs::write(&socket_path, b"occupied").unwrap();
+
+        let result = service.clone().start(thin.clone()).await;
+        assert!(result.is_err(), "start() should fail when bind fails");
+
+        // The failed start must have reset the started flag: after clearing the
+        // path, a second start() should bind successfully instead of no-op'ing
+        // on a stale flag (which would leave the service permanently dead).
+        std::fs::remove_file(&socket_path).unwrap();
+        service.clone().start(thin).await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            std::path::Path::new(socket_path.to_str().unwrap()).exists(),
+            "Listener should be bound after retry"
+        );
+
+        service.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn test_traces_discarded_when_emit_traces_false() {
         let temp_dir = tempdir().unwrap();
         let socket_path = temp_dir.path().join("shared_no_traces.sock");
@@ -1829,6 +2114,7 @@ mod tests {
             method: crate::services::plugins::relayer_api::PluginMethod::GetRelayerStatus,
             payload: serde_json::json!({}),
             http_request_id: None,
+            idempotency_key: None,
         };
         let legacy_json = serde_json::to_string(&legacy_request).unwrap() + "\n";
         client.write_all(legacy_json.as_bytes()).await.unwrap();
@@ -1880,6 +2166,7 @@ mod tests {
             method: crate::services::plugins::relayer_api::PluginMethod::GetRelayerStatus,
             payload: serde_json::json!({}),
             http_request_id: Some("nonexistent-exec-id".to_string()),
+            idempotency_key: None,
         };
         let legacy_json = serde_json::to_string(&legacy_request).unwrap() + "\n";
         client.write_all(legacy_json.as_bytes()).await.unwrap();
@@ -2001,6 +2288,7 @@ mod tests {
             relayer_id: "relayer-1".to_string(),
             method: crate::services::plugins::relayer_api::PluginMethod::GetRelayerStatus,
             payload: serde_json::json!({}),
+            idempotency_key: None,
         };
         client
             .write_all((serde_json::to_string(&api_request).unwrap() + "\n").as_bytes())

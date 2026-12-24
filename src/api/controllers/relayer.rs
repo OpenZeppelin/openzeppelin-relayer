@@ -10,11 +10,16 @@
 //! - Signing messages
 //! - JSON-RPC proxy
 use crate::{
+    api::controllers::idempotency::{
+        create_idempotent_detached, normalize_idempotency_key, transaction_request_fingerprint,
+    },
+    config::ServerConfig,
     domain::{
         get_network_relayer, get_network_relayer_by_model, get_relayer_by_id,
         get_relayer_transaction_by_model, get_transaction_by_id as get_tx_by_id,
-        GasAbstractionTrait, Relayer, RelayerFactory, RelayerFactoryTrait, SignDataRequest,
-        SignDataResponse, SignTransactionRequest, SignTypedDataRequest, Transaction,
+        transaction::is_final_state, GasAbstractionTrait, Relayer, RelayerFactory,
+        RelayerFactoryTrait, SignDataRequest, SignDataResponse, SignTransactionRequest,
+        SignTypedDataRequest, Transaction,
     },
     jobs::JobProducerTrait,
     models::{
@@ -26,7 +31,8 @@ use crate::{
         NetworkTransactionRequest, NetworkType, NotificationRepoModel, PaginationMeta,
         PaginationQuery, Relayer as RelayerDomainModel, RelayerRepoModel, RelayerRepoUpdater,
         RelayerResponse, Signer as SignerDomainModel, SignerRepoModel, ThinDataAppState,
-        TransactionRepoModel, TransactionResponse, TransactionStatus, UpdateRelayerRequestRaw,
+        TransactionListQuery, TransactionRepoModel, TransactionResponse, TransactionStatus,
+        UpdateRelayerRequestRaw,
     },
     repositories::{
         ApiKeyRepositoryTrait, NetworkRepository, PluginRepositoryTrait, RelayerRepository,
@@ -411,6 +417,7 @@ where
 ///
 /// * `relayer_id` - The ID of the relayer to send the transaction through.
 /// * `request` - The transaction request data.
+/// * `idempotency_key` - Optional `Idempotency-Key` header value.
 /// * `state` - The application state containing the relayer repository.
 ///
 /// # Returns
@@ -419,6 +426,7 @@ where
 pub async fn send_transaction(
     relayer_id: String,
     request: serde_json::Value,
+    idempotency_key: Option<String>,
     state: web::ThinData<DefaultAppState>,
 ) -> Result<HttpResponse, ApiError> {
     let relayer_repo_model = get_relayer_by_id(relayer_id, &state).await?;
@@ -431,7 +439,30 @@ pub async fn send_transaction(
 
     tx_request.validate(&relayer_repo_model)?;
 
-    let transaction = relayer.process_transaction_request(tx_request).await?;
+    // The key is read only after the relayer, request, and validation checks pass,
+    // so an invalid request never consumes the key.
+    let Some(raw_key) = idempotency_key else {
+        let transaction = relayer.process_transaction_request(tx_request).await?;
+        let transaction_response: TransactionResponse = transaction.into();
+        return Ok(HttpResponse::Ok().json(ApiResponse::success(transaction_response)));
+    };
+
+    let key = normalize_idempotency_key(&raw_key)?;
+
+    let fingerprint = transaction_request_fingerprint(&request)?;
+    let transaction = create_idempotent_detached(
+        state.transaction_repository.clone(),
+        relayer_repo_model.id.clone(),
+        key,
+        fingerprint,
+        ServerConfig::get_idempotency_key_ttl_seconds(),
+        move |tx_id| async move {
+            relayer
+                .process_transaction_request_with_id(tx_request, tx_id)
+                .await
+        },
+    )
+    .await?;
 
     let transaction_response: TransactionResponse = transaction.into();
 
@@ -471,9 +502,10 @@ where
         )));
     }
     // validation purpose only, checks if relayer exists
-    get_relayer_by_id(relayer_id, &state).await?;
+    get_relayer_by_id(relayer_id.clone(), &state).await?;
 
     let transaction = get_tx_by_id(transaction_id, &state).await?;
+    ensure_owned_by(&transaction, &relayer_id)?;
 
     let transaction_response: TransactionResponse = transaction.into();
 
@@ -540,7 +572,7 @@ where
 /// A paginated list of transactions
 pub async fn list_transactions<J, RR, TR, NR, NFR, SR, TCR, PR, AKR>(
     relayer_id: String,
-    query: PaginationQuery,
+    query: TransactionListQuery,
     state: ThinDataAppState<J, RR, TR, NR, NFR, SR, TCR, PR, AKR>,
 ) -> Result<HttpResponse, ApiError>
 where
@@ -556,10 +588,35 @@ where
 {
     get_relayer_by_id(relayer_id.clone(), &state).await?;
 
-    let transactions = state
-        .transaction_repository
-        .find_by_relayer_id(&relayer_id, query)
-        .await?;
+    let pagination = PaginationQuery::from(query.clone());
+    let transactions = match &query.status {
+        Some(status) => {
+            // Hide cancelled-in-progress transactions from active-status listings: a
+            // cancelled tx keeps its non-terminal status with is_canceled=true until its
+            // replacement NOOP mines (then it becomes Canceled), so without this it would
+            // still appear under e.g. ?status=Submitted. We only exclude for non-terminal
+            // statuses, so ?status=Canceled still returns settled cancellations. The
+            // exclusion is applied in the repository (before pagination) so the page and
+            // total stay consistent.
+            let exclude_canceled = !is_final_state(status);
+            state
+                .transaction_repository
+                .find_by_status_paginated_filtered(
+                    &relayer_id,
+                    std::slice::from_ref(status),
+                    pagination,
+                    false,
+                    exclude_canceled,
+                )
+                .await?
+        }
+        None => {
+            state
+                .transaction_repository
+                .find_by_relayer_id(&relayer_id, pagination)
+                .await?
+        }
+    };
 
     let transaction_response_list: Vec<TransactionResponse> =
         transactions.items.into_iter().map(|t| t.into()).collect();
@@ -608,6 +665,75 @@ where
     Ok(HttpResponse::Ok().json(ApiResponse::success(result)))
 }
 
+/// Reports a transaction of another relayer as missing, so a route cannot
+/// read or act on a record its relayer does not own.
+pub(crate) fn ensure_owned_by(tx: &TransactionRepoModel, relayer_id: &str) -> Result<(), ApiError> {
+    if tx.relayer_id == relayer_id {
+        Ok(())
+    } else {
+        Err(ApiError::NotFound(format!(
+            "Transaction with ID {} not found",
+            tx.id
+        )))
+    }
+}
+
+/// Retry a mutation with a fresh primary read after each version conflict.
+/// A record owned by another relayer is reported as missing before `apply`.
+async fn retry_transaction_update<TR, F, Fut>(
+    repo: &TR,
+    relayer_id: &str,
+    transaction_id: &str,
+    mut apply: F,
+) -> Result<TransactionRepoModel, ApiError>
+where
+    TR: TransactionRepository + Sync,
+    F: FnMut(TransactionRepoModel) -> Fut,
+    Fut: std::future::Future<Output = Result<TransactionRepoModel, ApiError>>,
+{
+    let mut attempts = 0;
+    loop {
+        let tx = repo
+            .get_by_id_on_primary(transaction_id.to_string())
+            .await?;
+        ensure_owned_by(&tx, relayer_id)?;
+        attempts += 1;
+        match apply(tx).await {
+            Err(ApiError::Conflict(_)) if attempts < 3 => continue,
+            result => return result,
+        }
+    }
+}
+
+/// Like `retry_transaction_update`, but a retry that finds the record already
+/// canceled returns it: the conflict may come from a lost reply on a cancel
+/// that applied, and a second cancel would build a second NOOP.
+async fn retry_cancel<TR, F, Fut>(
+    repo: &TR,
+    relayer_id: &str,
+    transaction_id: &str,
+    mut cancel: F,
+) -> Result<TransactionRepoModel, ApiError>
+where
+    TR: TransactionRepository + Sync,
+    F: FnMut(TransactionRepoModel) -> Fut,
+    Fut: std::future::Future<Output = Result<TransactionRepoModel, ApiError>>,
+{
+    let mut retry = false;
+    retry_transaction_update(repo, relayer_id, transaction_id, |tx| {
+        let already_canceled = std::mem::replace(&mut retry, true)
+            && (tx.status == TransactionStatus::Canceled || tx.is_canceled == Some(true));
+        let result = (!already_canceled).then(|| cancel(tx.clone()));
+        async move {
+            match result {
+                Some(fut) => fut.await,
+                None => Ok(tx),
+            }
+        }
+    })
+    .await
+}
+
 /// Cancels a specific transaction for a relayer.
 ///
 /// # Arguments
@@ -629,11 +755,18 @@ pub async fn cancel_transaction(
 
     let relayer_transaction = get_relayer_transaction_by_model(relayer.clone(), &state).await?;
 
-    let transaction_to_cancel = get_tx_by_id(transaction_id, &state).await?;
-
-    let canceled_transaction = relayer_transaction
-        .cancel_transaction(transaction_to_cancel)
-        .await?;
+    let canceled_transaction = retry_cancel(
+        &*state.transaction_repository,
+        &relayer_id,
+        &transaction_id,
+        |tx| async {
+            relayer_transaction
+                .cancel_transaction(tx)
+                .await
+                .map_err(ApiError::from)
+        },
+    )
+    .await?;
 
     let transaction_response: TransactionResponse = canceled_transaction.into();
 
@@ -665,15 +798,21 @@ pub async fn replace_transaction(
         NetworkTransactionRequest::from_json(&relayer.network_type, request.clone())?;
     new_tx_request.validate(&relayer)?;
 
-    let transaction_to_replace = state
-        .transaction_repository
-        .get_by_id(transaction_id)
-        .await?;
-
     let relayer_transaction = get_relayer_transaction_by_model(relayer.clone(), &state).await?;
-    let replaced_transaction = relayer_transaction
-        .replace_transaction(transaction_to_replace, new_tx_request)
-        .await?;
+    let replaced_transaction = retry_transaction_update(
+        &*state.transaction_repository,
+        &relayer_id,
+        &transaction_id,
+        |tx| async {
+            let request =
+                NetworkTransactionRequest::from_json(&relayer.network_type, request.clone())?;
+            relayer_transaction
+                .replace_transaction(tx, request)
+                .await
+                .map_err(ApiError::from)
+        },
+    )
+    .await?;
 
     let transaction_response: TransactionResponse = replaced_transaction.into();
 
@@ -1080,6 +1219,7 @@ mod tests {
 
         // Add EVM policies
         request.policies = Some(CreateRelayerPolicyRequest::Evm(RelayerEvmPolicy {
+            include_revert_data: None,
             gas_price_cap: Some(50000000000),
             min_balance: Some(1000000000000000000),
             eip1559_pricing: Some(true),
@@ -1136,6 +1276,7 @@ mod tests {
 
         // Add partial EVM policies
         request.policies = Some(CreateRelayerPolicyRequest::Evm(RelayerEvmPolicy {
+            include_revert_data: None,
             gas_price_cap: Some(30000000000),
             eip1559_pricing: Some(false),
             min_balance: None,
@@ -1551,6 +1692,99 @@ mod tests {
         assert!(api_response.success);
         let data = api_response.data.unwrap();
         assert_eq!(data.len(), 0);
+    }
+
+    // LIST TRANSACTIONS TESTS
+
+    /// Builds a transaction for `test-relayer` with a specific id, status and cancel flag.
+    fn tx_for_listing(
+        id: &str,
+        status: TransactionStatus,
+        is_canceled: Option<bool>,
+    ) -> TransactionRepoModel {
+        let mut tx = create_mock_transaction();
+        tx.id = id.to_string();
+        tx.relayer_id = "test-relayer".to_string();
+        tx.status = status;
+        tx.is_canceled = is_canceled;
+        tx
+    }
+
+    fn returned_ids(body: &[u8]) -> Vec<String> {
+        let api_response: ApiResponse<Vec<serde_json::Value>> =
+            serde_json::from_slice(body).unwrap();
+        assert!(api_response.success);
+        api_response
+            .data
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// A cancelled-in-progress transaction (non-terminal status + is_canceled=true) must be
+    /// hidden from active-status listings such as ?status=Submitted.
+    #[actix_web::test]
+    async fn test_list_transactions_excludes_canceled_from_active_status() {
+        let relayer = create_mock_relayer("test-relayer".to_string(), false);
+        let txs = vec![
+            tx_for_listing("tx-submitted-1", TransactionStatus::Submitted, None),
+            tx_for_listing("tx-submitted-2", TransactionStatus::Submitted, Some(false)),
+            tx_for_listing(
+                "tx-cancel-inflight",
+                TransactionStatus::Submitted,
+                Some(true),
+            ),
+        ];
+        let app_state =
+            create_mock_app_state(None, Some(vec![relayer]), None, None, None, Some(txs)).await;
+
+        let query = TransactionListQuery {
+            page: 1,
+            per_page: 10,
+            status: Some(TransactionStatus::Submitted),
+        };
+
+        let result =
+            list_transactions("test-relayer".to_string(), query, web::ThinData(app_state)).await;
+
+        let response = result.unwrap();
+        assert_eq!(response.status(), 200);
+        let ids = returned_ids(&to_bytes(response.into_body()).await.unwrap());
+
+        assert!(
+            !ids.contains(&"tx-cancel-inflight".to_string()),
+            "cancelled-in-progress tx must not appear under ?status=Submitted, got {ids:?}"
+        );
+        assert_eq!(ids.len(), 2, "only the two non-cancelled txs should remain");
+    }
+
+    /// Once the cancellation NOOP mines, the transaction becomes terminal Canceled and must
+    /// remain visible under ?status=Canceled (the exclusion only applies to active statuses).
+    #[actix_web::test]
+    async fn test_list_transactions_includes_canceled_under_canceled_status() {
+        let relayer = create_mock_relayer("test-relayer".to_string(), false);
+        let txs = vec![
+            tx_for_listing("tx-submitted-1", TransactionStatus::Submitted, None),
+            tx_for_listing("tx-canceled-done", TransactionStatus::Canceled, Some(true)),
+        ];
+        let app_state =
+            create_mock_app_state(None, Some(vec![relayer]), None, None, None, Some(txs)).await;
+
+        let query = TransactionListQuery {
+            page: 1,
+            per_page: 10,
+            status: Some(TransactionStatus::Canceled),
+        };
+
+        let result =
+            list_transactions("test-relayer".to_string(), query, web::ThinData(app_state)).await;
+
+        let response = result.unwrap();
+        assert_eq!(response.status(), 200);
+        let ids = returned_ids(&to_bytes(response.into_body()).await.unwrap());
+
+        assert_eq!(ids, vec!["tx-canceled-done".to_string()]);
     }
 
     // GET RELAYER TESTS
@@ -2438,5 +2672,188 @@ mod tests {
         } else {
             panic!("Expected ForbiddenError for paused relayer");
         }
+    }
+}
+
+#[cfg(test)]
+mod version_retry_tests {
+    use super::*;
+    use crate::models::TransactionUpdateRequest;
+    use crate::repositories::InMemoryTransactionRepository;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn mutation_conflict_reloads_primary_and_retries() {
+        let repo = InMemoryTransactionRepository::new();
+        let tx = repo.create(TransactionRepoModel::default()).await.unwrap();
+        let calls = AtomicUsize::new(0);
+        let updated = retry_transaction_update(&repo, &tx.relayer_id, &tx.id, |snapshot| {
+            let repo = &repo;
+            let calls = &calls;
+            async move {
+                let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(snapshot.version, attempt as u64);
+                if attempt < 2 {
+                    repo.partial_update(snapshot.id.clone(), TransactionUpdateRequest::default())
+                        .await?;
+                }
+                repo.partial_update_if_version(
+                    snapshot.id,
+                    snapshot.version,
+                    TransactionUpdateRequest {
+                        status: Some(TransactionStatus::Canceled),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|e| crate::models::TransactionError::from(e).into())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(updated.status, TransactionStatus::Canceled);
+        assert_eq!(updated.version, 3);
+    }
+
+    #[tokio::test]
+    async fn cancel_retry_after_applied_cancel_returns_record() {
+        let repo = InMemoryTransactionRepository::new();
+        let tx = repo.create(TransactionRepoModel::default()).await.unwrap();
+        let calls = AtomicUsize::new(0);
+        let result = retry_cancel(&repo, &tx.relayer_id, &tx.id, |snapshot| {
+            let repo = &repo;
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                // The cancel applies, but its reply is lost.
+                repo.partial_update(
+                    snapshot.id,
+                    TransactionUpdateRequest {
+                        status: Some(TransactionStatus::Canceled),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                Err(ApiError::Conflict("lost reply".into()))
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no second cancel");
+        assert_eq!(result.status, TransactionStatus::Canceled);
+    }
+
+    #[tokio::test]
+    async fn cancel_of_already_canceled_record_still_fails_first_time() {
+        let repo = InMemoryTransactionRepository::new();
+        let tx = TransactionRepoModel {
+            status: TransactionStatus::Canceled,
+            ..Default::default()
+        };
+        let tx = repo.create(tx).await.unwrap();
+        let result = retry_cancel(&repo, &tx.relayer_id, &tx.id, |_| {
+            std::future::ready(Err(ApiError::BadRequest("cannot cancel".into())))
+        })
+        .await;
+        assert!(matches!(result, Err(ApiError::BadRequest(_))));
+    }
+
+    fn owned_by(relayer_id: &str, status: TransactionStatus) -> TransactionRepoModel {
+        TransactionRepoModel {
+            relayer_id: relayer_id.to_string(),
+            status,
+            ..Default::default()
+        }
+    }
+
+    /// Replace: a record of another relayer is missing to this route, and the
+    /// mutation (signing, writes, jobs) never runs.
+    #[tokio::test]
+    async fn replace_of_other_relayers_record_is_not_found() {
+        let repo = InMemoryTransactionRepository::new();
+        let tx = repo
+            .create(owned_by("relayer-b", TransactionStatus::Submitted))
+            .await
+            .unwrap();
+        let calls = AtomicUsize::new(0);
+        let result = retry_transaction_update(&repo, "relayer-a", &tx.id, |snapshot| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok(snapshot))
+        })
+        .await;
+        assert!(matches!(result, Err(ApiError::NotFound(_))), "{result:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "mutation must not run");
+        let stored = repo.get_by_id(tx.id).await.unwrap();
+        assert_eq!(stored.version, tx.version, "no write");
+    }
+
+    /// Cancel: same, and the check precedes the already-canceled return, so
+    /// another relayer's canceled record is not returned either.
+    #[tokio::test]
+    async fn cancel_of_other_relayers_record_is_not_found() {
+        for status in [TransactionStatus::Submitted, TransactionStatus::Canceled] {
+            let repo = InMemoryTransactionRepository::new();
+            let tx = repo.create(owned_by("relayer-b", status)).await.unwrap();
+            let calls = AtomicUsize::new(0);
+            let result = retry_cancel(&repo, "relayer-a", &tx.id, |snapshot| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                // A lost-reply conflict would make the retry take the
+                // already-canceled return.
+                let _ = snapshot;
+                std::future::ready(Err(ApiError::Conflict("lost reply".into())))
+            })
+            .await;
+            assert!(matches!(result, Err(ApiError::NotFound(_))), "{result:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "cancel must not run");
+            let stored = repo.get_by_id(tx.id).await.unwrap();
+            assert_eq!(stored.version, tx.version, "no write");
+        }
+    }
+
+    /// GET by ID: a record of another relayer is not returned.
+    #[actix_web::test]
+    async fn get_by_id_of_other_relayers_record_is_not_found() {
+        use crate::utils::mocks::mockutils::{create_mock_app_state, create_mock_relayer};
+        let relayers = vec![
+            create_mock_relayer("relayer-a".to_string(), false),
+            create_mock_relayer("relayer-b".to_string(), false),
+        ];
+        let tx = TransactionRepoModel {
+            id: "tx-of-b".to_string(),
+            ..owned_by("relayer-b", TransactionStatus::Submitted)
+        };
+        let app_state =
+            create_mock_app_state(None, Some(relayers), None, None, None, Some(vec![tx])).await;
+        let state = web::ThinData(app_state);
+
+        let result = get_transaction_by_id(
+            "relayer-a".to_string(),
+            "tx-of-b".to_string(),
+            state.clone(),
+        )
+        .await;
+        assert!(matches!(result, Err(ApiError::NotFound(_))));
+
+        let owner =
+            get_transaction_by_id("relayer-b".to_string(), "tx-of-b".to_string(), state).await;
+        assert_eq!(owner.unwrap().status(), 200);
+    }
+
+    #[tokio::test]
+    async fn mutation_conflict_returns_409_after_three_attempts() {
+        let repo = InMemoryTransactionRepository::new();
+        let tx = repo.create(TransactionRepoModel::default()).await.unwrap();
+        let calls = AtomicUsize::new(0);
+        let result = retry_transaction_update(&repo, &tx.relayer_id, &tx.id, |_| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Err(ApiError::Conflict("busy".into())))
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        use actix_web::ResponseError;
+        assert_eq!(
+            result.unwrap_err().error_response().status(),
+            actix_web::http::StatusCode::CONFLICT
+        );
     }
 }
