@@ -119,6 +119,10 @@ pub enum SolanaProviderError {
     /// Transaction already processed (permanent - duplicate)
     #[error("Transaction already processed: {0}")]
     AlreadyProcessed(String),
+
+    /// The node answered, but it does not know the signature (transient - it may land later)
+    #[error("Transaction signature not found: {0}")]
+    SignatureNotFound(String),
 }
 
 impl SolanaProviderError {
@@ -131,6 +135,7 @@ impl SolanaProviderError {
     /// - `NetworkError`: IO/connection errors, timeouts, network unavailable
     /// - `RpcError`: RPC protocol issues, node lag, sync pending (-32004, -32005, -32014, -32016)
     /// - `BlockhashNotFound`: Can rebuild transaction with fresh blockhash (-32008)
+    /// - `SignatureNotFound`: The transaction may still land
     /// - `SelectorError`: Can retry with different RPC node
     /// - `RequestError`: HTTP errors with retriable status codes (5xx, 408, 425, 429)
     ///
@@ -147,6 +152,7 @@ impl SolanaProviderError {
             SolanaProviderError::NetworkError(_) => true,
             SolanaProviderError::RpcError(_) => true,
             SolanaProviderError::BlockhashNotFound(_) => true,
+            SolanaProviderError::SignatureNotFound(_) => true,
             SolanaProviderError::SelectorError(_) => true,
 
             // RequestError - check status code to determine if retriable
@@ -960,8 +966,8 @@ impl SolanaProviderTrait for SolanaProvider {
                     Ok(SolanaTransactionStatus::Processed)
                 }
             }
-            Some(None) => Err(SolanaProviderError::RpcError(
-                "Transaction confirmation status not available".to_string(),
+            Some(None) => Err(SolanaProviderError::SignatureNotFound(
+                signature.to_string(),
             )),
             None => Err(SolanaProviderError::RpcError(
                 "Transaction confirmation status not available".to_string(),

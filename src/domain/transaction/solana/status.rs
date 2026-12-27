@@ -320,7 +320,10 @@ where
     ///
     /// Falls back to created_at for Pending transactions where sent_at is not yet set.
     /// Returns None if both timestamps are missing or invalid.
-    fn get_time_since_sent_or_created_at(&self, tx: &TransactionRepoModel) -> Option<Duration> {
+    pub(super) fn get_time_since_sent_or_created_at(
+        &self,
+        tx: &TransactionRepoModel,
+    ) -> Option<Duration> {
         // Try sent_at first, fallback to created_at for Pending transactions
         let timestamp = tx.sent_at.as_ref().or(Some(&tx.created_at))?;
         match DateTime::parse_from_rfc3339(timestamp) {
@@ -337,20 +340,29 @@ where
     /// This prevents double-execution by verifying that none of the previous
     /// submission attempts are already processed before resubmitting with a new blockhash.
     ///
+    /// The current signature is checked too, because `hashes` only gets the signature
+    /// of the first submission after the node accepted it.
+    ///
     /// Returns:
     /// - `Ok(Some((signature, status)))` if a signature was found on-chain
-    /// - `Ok(None)` if no signature was found on-chain
+    /// - `Ok(None)` if the node knows none of the signatures
+    /// - `Err` if a lookup failed, so it is unknown whether a signature is on-chain
     ///
     /// Critical for handling race conditions where:
     /// - Transaction was sent but DB update failed
     /// - Transaction is in mempool when resubmit logic runs
     /// - RPC indexing lag causes signature lookup to fail temporarily
-    async fn check_any_signature_on_chain(
+    pub(super) async fn check_any_signature_on_chain(
         &self,
         tx: &TransactionRepoModel,
     ) -> Result<Option<(String, SolanaTransactionStatus)>, TransactionError> {
-        // Check all previous signatures stored in hashes
-        for (idx, sig_str) in tx.hashes.iter().enumerate() {
+        let current_signature = tx.network_data.get_solana_transaction_data()?.signature;
+        let current_signature = current_signature
+            .iter()
+            .filter(|signature| !tx.hashes.contains(signature));
+        let mut lookup_error = None;
+
+        for (idx, sig_str) in tx.hashes.iter().chain(current_signature).enumerate() {
             let signature = match Signature::from_str(sig_str) {
                 Ok(sig) => sig,
                 Err(e) => {
@@ -376,28 +388,38 @@ where
                     );
                     return Ok(Some((sig_str.clone(), solana_status)));
                 }
-                Err(e) => {
-                    // Signature not found or RPC error - continue checking others
+                Err(SolanaProviderError::SignatureNotFound(_)) => {
                     debug!(
                         tx_id = %tx.id,
                         signature = %sig_str,
                         signature_idx = idx,
-                        error = %e,
-                        "signature not found on-chain or RPC error"
+                        "signature not found on-chain"
                     );
-                    continue;
+                }
+                Err(e) => {
+                    // Another signature can still answer the question - continue checking others
+                    warn!(
+                        tx_id = %tx.id,
+                        signature = %sig_str,
+                        signature_idx = idx,
+                        error = %e,
+                        "failed to look up signature"
+                    );
+                    lookup_error = Some(e);
                 }
             }
         }
 
-        // No signatures found on-chain
-        Ok(None)
+        match lookup_error {
+            Some(e) => Err(TransactionError::UnderlyingSolanaProvider(e)),
+            None => Ok(None),
+        }
     }
 
     /// Check if the blockhash in the transaction is still valid
     ///
     /// Queries the chain to see if the blockhash is still recognized
-    async fn is_blockhash_valid(
+    pub(super) async fn is_blockhash_valid(
         &self,
         transaction: &SolanaTransaction,
         tx_id: &str,
@@ -1435,6 +1457,16 @@ mod tests {
 
         let tx_id = tx.id.clone();
 
+        // The current signature did not land
+        provider
+            .expect_get_transaction_status()
+            .with(eq(Signature::from_str(signature_str)?))
+            .times(1)
+            .returning(|signature| {
+                let signature = signature.to_string();
+                Box::pin(async { Err(SolanaProviderError::SignatureNotFound(signature)) })
+            });
+
         // Mock provider calls
         provider
             .expect_is_blockhash_valid()
@@ -1508,6 +1540,16 @@ mod tests {
 
         let tx_id = tx.id.clone();
 
+        // The current signature did not land
+        provider
+            .expect_get_transaction_status()
+            .with(eq(Signature::from_str(signature_str)?))
+            .times(1)
+            .returning(|signature| {
+                let signature = signature.to_string();
+                Box::pin(async { Err(SolanaProviderError::SignatureNotFound(signature)) })
+            });
+
         // Mock provider calls
         provider
             .expect_is_blockhash_valid()
@@ -1567,7 +1609,11 @@ mod tests {
             .with(eq(Signature::from_str(signature1)?))
             .times(1)
             .returning(|_| {
-                Box::pin(async { Err(SolanaProviderError::RpcError("not found".to_string())) })
+                Box::pin(async {
+                    Err(SolanaProviderError::SignatureNotFound(
+                        "not found".to_string(),
+                    ))
+                })
             });
 
         provider
@@ -1615,7 +1661,11 @@ mod tests {
             .with(eq(Signature::from_str(signature1)?))
             .times(1)
             .returning(|_| {
-                Box::pin(async { Err(SolanaProviderError::RpcError("not found".to_string())) })
+                Box::pin(async {
+                    Err(SolanaProviderError::SignatureNotFound(
+                        "not found".to_string(),
+                    ))
+                })
             });
 
         provider
@@ -1623,7 +1673,11 @@ mod tests {
             .with(eq(Signature::from_str(signature2)?))
             .times(1)
             .returning(|_| {
-                Box::pin(async { Err(SolanaProviderError::RpcError("not found".to_string())) })
+                Box::pin(async {
+                    Err(SolanaProviderError::SignatureNotFound(
+                        "not found".to_string(),
+                    ))
+                })
             });
 
         let handler = SolanaRelayerTransaction::new(
