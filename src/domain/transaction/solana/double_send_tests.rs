@@ -5,6 +5,7 @@
 //! an in-memory repository and a fake chain that records every transaction that lands.
 use super::SolanaRelayerTransaction;
 use crate::{
+    constants::{MAXIMUM_SOLANA_TX_ATTEMPTS, SOLANA_SENT_TIMEOUT_MINUTES},
     domain::transaction::Transaction as _,
     jobs::{MockJobProducerTrait, TransactionCommand},
     models::{
@@ -391,6 +392,49 @@ async fn test_dropped_transaction_is_resubmitted() {
     harness.chain.lock().unwrap().drop_transactions = false;
     harness.expire_blockhash().await;
     harness.check_status().await.unwrap();
+    harness.check_status().await.unwrap();
+
+    assert_eq!(harness.landed(), 1);
+    assert_eq!(harness.stored().await.status, TransactionStatus::Confirmed);
+}
+
+#[tokio::test]
+async fn test_last_attempt_is_not_failed_while_it_can_land() {
+    let harness = Harness::new(TransactionStatus::Submitted).await;
+    let mut tx = harness.stored().await;
+    let earlier_attempts = MAXIMUM_SOLANA_TX_ATTEMPTS - 1;
+    tx.hashes
+        .resize_with(earlier_attempts, || Signature::new_unique().to_string());
+    harness.repo.update(tx.id.clone(), tx).await.unwrap();
+    harness.chain.lock().unwrap().drop_transactions = true;
+
+    harness.expire_blockhash().await;
+    harness.check_status().await.unwrap();
+    harness.check_status().await.unwrap();
+
+    let tx = harness.stored().await;
+    assert_eq!(tx.hashes.len(), MAXIMUM_SOLANA_TX_ATTEMPTS);
+    assert_eq!(tx.status, TransactionStatus::Submitted);
+
+    // The network includes it later
+    let signature = Signature::from_str(&harness.signature().await.unwrap()).unwrap();
+    harness.chain.lock().unwrap().landed.push(signature);
+    harness.check_status().await.unwrap();
+    assert_eq!(harness.stored().await.status, TransactionStatus::Confirmed);
+}
+
+#[tokio::test]
+async fn test_landed_transaction_is_not_failed_by_sent_timeout() {
+    let harness = Harness::new(TransactionStatus::Sent).await;
+    let mut tx = harness.stored().await;
+    tx.created_at = (Utc::now() - Duration::minutes(SOLANA_SENT_TIMEOUT_MINUTES + 1)).to_rfc3339();
+    harness.repo.update(tx.id.clone(), tx).await.unwrap();
+    harness.chain.lock().unwrap().lose_replies = true;
+    let _ = harness
+        .worker
+        .submit_transaction(harness.stored().await)
+        .await;
+
     harness.check_status().await.unwrap();
 
     assert_eq!(harness.landed(), 1);

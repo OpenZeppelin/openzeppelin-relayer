@@ -552,11 +552,12 @@ where
     ///
     /// This method performs the following steps:
     /// 1. Checks if the transaction's `valid_until` timestamp has expired.
-    /// 2. Verifies if the transaction has exceeded status-based timeouts or attempt limits.
-    /// 3. Ensures enough time has passed since `sent_at` or `created_at` for resubmission checks.
-    /// 4. Checks if any previous signatures are already on-chain to prevent double-execution.
-    /// 5. Validates the blockhash and schedules a resubmit job if expired and resubmitable.
-    /// 6. Marks the transaction as expired or failed if resubmission is not possible.
+    /// 2. Ensures enough time has passed since `sent_at` or `created_at` for resubmission checks.
+    /// 3. Checks if any previous signatures are already on-chain to prevent double-execution.
+    /// 4. Checks that the blockhash is expired, so that the last attempt can't land anymore.
+    /// 5. Verifies if the transaction has exceeded status-based timeouts or attempt limits.
+    /// 6. Schedules a resubmit job if the transaction is resubmitable.
+    /// 7. Marks the transaction as expired or failed if resubmission is not possible.
     ///
     /// Returns the updated transaction or an error if the operation fails.
     async fn handle_resubmit_or_expiration(
@@ -578,7 +579,78 @@ where
                 .await;
         }
 
-        // Step 2: Check if transaction has exceeded timeout or attempt limit
+        // Step 2: Check if enough time has passed for blockhash check
+        let time_since_sent = match self.get_time_since_sent_or_created_at(&tx) {
+            Some(duration) => duration,
+            None => {
+                debug!(tx_id = %tx.id, "both sent_at and created_at are missing or invalid, skipping resubmit check");
+                return Ok(tx);
+            }
+        };
+
+        if time_since_sent.num_seconds() < SOLANA_MIN_AGE_FOR_RESUBMIT_CHECK_SECONDS {
+            debug!(
+                tx_id = %tx.id,
+                time_since_sent_secs = time_since_sent.num_seconds(),
+                min_age = SOLANA_MIN_AGE_FOR_RESUBMIT_CHECK_SECONDS,
+                "transaction too young for blockhash expiration check"
+            );
+            return Ok(tx);
+        }
+
+        // Step 3: Check if any previous signature is already on-chain
+        // This prevents double-execution if:
+        // - Transaction was sent but DB update failed
+        // - Transaction is still in mempool/processing
+        // - RPC had temporary indexing lag
+        // - Jobs timeouts causing double-execution
+        if let Some((found_signature, solana_status)) =
+            self.check_any_signature_on_chain(&tx).await?
+        {
+            info!(
+                tx_id = %tx.id,
+                signature = %found_signature,
+                on_chain_status = ?solana_status,
+                "transaction found on-chain with previous signature, updating to final state"
+            );
+
+            // Map Solana on-chain status to repository status
+            let new_status = map_solana_status_to_transaction_status(solana_status);
+
+            // Update transaction with correct signature and status
+            let solana_data = tx.network_data.get_solana_transaction_data()?;
+            let updated_solana_data = SolanaTransactionData {
+                signature: Some(found_signature),
+                ..solana_data
+            };
+            let updated_network_data = NetworkTransactionData::Solana(updated_solana_data);
+
+            // Update status, signature, and send notification using shared method
+            return self
+                .update_transaction_status_and_send_notification(
+                    tx,
+                    new_status,
+                    Some(updated_network_data),
+                )
+                .await;
+        }
+
+        // Step 4: Decode transaction to extract blockhash
+        let transaction = decode_solana_transaction(&tx)?;
+
+        // Step 5: Check if blockhash is expired
+        let blockhash_valid = self.is_blockhash_valid(&transaction, &tx.id).await?;
+
+        if blockhash_valid {
+            debug!(
+                tx_id = %tx.id,
+                "blockhash still valid, no action needed"
+            );
+            return Ok(tx);
+        }
+
+        // Step 6: Check if transaction has exceeded timeout or attempt limit
+        // After the checks above, so that an attempt that landed or can still land is not failed
         if tx.status == TransactionStatus::Submitted {
             // For Submitted status, use attempt-based limiting instead of timeout
             if too_many_solana_attempts(&tx) {
@@ -620,76 +692,6 @@ where
                     ),
                 )
                 .await;
-        }
-
-        // Step 3: Check if enough time has passed for blockhash check
-        let time_since_sent = match self.get_time_since_sent_or_created_at(&tx) {
-            Some(duration) => duration,
-            None => {
-                debug!(tx_id = %tx.id, "both sent_at and created_at are missing or invalid, skipping resubmit check");
-                return Ok(tx);
-            }
-        };
-
-        if time_since_sent.num_seconds() < SOLANA_MIN_AGE_FOR_RESUBMIT_CHECK_SECONDS {
-            debug!(
-                tx_id = %tx.id,
-                time_since_sent_secs = time_since_sent.num_seconds(),
-                min_age = SOLANA_MIN_AGE_FOR_RESUBMIT_CHECK_SECONDS,
-                "transaction too young for blockhash expiration check"
-            );
-            return Ok(tx);
-        }
-
-        // Step 4: Check if any previous signature is already on-chain
-        // This prevents double-execution if:
-        // - Transaction was sent but DB update failed
-        // - Transaction is still in mempool/processing
-        // - RPC had temporary indexing lag
-        // - Jobs timeouts causing double-execution
-        if let Some((found_signature, solana_status)) =
-            self.check_any_signature_on_chain(&tx).await?
-        {
-            info!(
-                tx_id = %tx.id,
-                signature = %found_signature,
-                on_chain_status = ?solana_status,
-                "transaction found on-chain with previous signature, updating to final state"
-            );
-
-            // Map Solana on-chain status to repository status
-            let new_status = map_solana_status_to_transaction_status(solana_status);
-
-            // Update transaction with correct signature and status
-            let solana_data = tx.network_data.get_solana_transaction_data()?;
-            let updated_solana_data = SolanaTransactionData {
-                signature: Some(found_signature),
-                ..solana_data
-            };
-            let updated_network_data = NetworkTransactionData::Solana(updated_solana_data);
-
-            // Update status, signature, and send notification using shared method
-            return self
-                .update_transaction_status_and_send_notification(
-                    tx,
-                    new_status,
-                    Some(updated_network_data),
-                )
-                .await;
-        }
-
-        // Step 5: Decode transaction to extract blockhash
-        let transaction = decode_solana_transaction(&tx)?;
-
-        // Step 6: Check if blockhash is expired
-        let blockhash_valid = self.is_blockhash_valid(&transaction, &tx.id).await?;
-
-        if blockhash_valid {
-            debug!(
-                tx_id = %tx.id,
-                "blockhash still valid, no action needed"
-            );
-            return Ok(tx);
         }
 
         info!(
@@ -1265,25 +1267,36 @@ mod tests {
         let signature_str =
             "4XFPmbPT4TRchFWNmQD2N8BhjxJQKqYdXWQG7kJJtxCBZ8Y9WtNDoPAwQaHFYnVynCjMVyF9TCMrpPFkEpG7LpZr";
         let mut tx = create_tx_with_signature(TransactionStatus::Submitted, Some(signature_str));
-        tx.hashes = vec!["sig".to_string(); MAXIMUM_SOLANA_TX_ATTEMPTS + 1];
-        tx.sent_at = Some(Utc::now().to_rfc3339()); // Ensure sent_at is set
+        tx.hashes = vec![signature_str.to_string(); MAXIMUM_SOLANA_TX_ATTEMPTS];
+        tx.sent_at = Some(
+            (Utc::now() - Duration::seconds(SOLANA_MIN_AGE_FOR_RESUBMIT_CHECK_SECONDS + 10))
+                .to_rfc3339(),
+        );
+        let payer = Pubkey::new_unique();
+        let instruction = system_instruction::transfer(&payer, &Pubkey::new_unique(), 1000);
+        let transaction = SolanaTransaction::new_with_payer(&[instruction], Some(&payer));
+        tx.network_data = NetworkTransactionData::Solana(SolanaTransactionData {
+            transaction: Some(base64_encode(&bincode::serialize(&transaction)?)),
+            instructions: None,
+            signature: Some(signature_str.to_string()),
+        });
 
         let tx_id = tx.id.clone();
 
-        // Mock provider call - return error to skip status update, go straight to resubmit check
+        // The last attempt did not land and can't land anymore
         provider
             .expect_get_transaction_status()
             .with(eq(Signature::from_str(signature_str)?))
-            .times(1)
-            .returning(|_| {
-                Box::pin(async {
-                    Err(crate::services::provider::SolanaProviderError::RpcError(
-                        "test error".to_string(),
-                    ))
-                })
+            .returning(|signature| {
+                let signature = signature.to_string();
+                Box::pin(async { Err(SolanaProviderError::SignatureNotFound(signature)) })
             });
+        provider
+            .expect_is_blockhash_valid()
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok(false) }));
 
-        // Should mark as failed due to too many attempts (happens after status check)
+        // Should mark as failed due to too many attempts
         tx_repo
             .expect_partial_update()
             .withf(move |tx_id_param, update_req| {
