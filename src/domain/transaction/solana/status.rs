@@ -553,8 +553,8 @@ where
     /// This method performs the following steps:
     /// 1. Checks if the transaction's `valid_until` timestamp has expired.
     /// 2. Ensures enough time has passed since `sent_at` or `created_at` for resubmission checks.
-    /// 3. Checks if any previous signatures are already on-chain to prevent double-execution.
-    /// 4. Checks that the blockhash is expired, so that the last attempt can't land anymore.
+    /// 3. Checks if the blockhash is expired, so that the last attempt can't land anymore.
+    /// 4. Checks if any previous signatures are already on-chain to prevent double-execution.
     /// 5. Verifies if the transaction has exceeded status-based timeouts or attempt limits.
     /// 6. Schedules a resubmit job if the transaction is resubmitable.
     /// 7. Marks the transaction as expired or failed if resubmission is not possible.
@@ -598,7 +598,14 @@ where
             return Ok(tx);
         }
 
-        // Step 3: Check if any previous signature is already on-chain
+        // Step 3: Decode transaction to extract blockhash
+        let transaction = decode_solana_transaction(&tx)?;
+
+        // Step 4: Check if blockhash is expired
+        // Before the signature lookup, so that an expired attempt can't land unnoticed in between
+        let blockhash_valid = self.is_blockhash_valid(&transaction, &tx.id).await?;
+
+        // Step 5: Check if any previous signature is already on-chain
         // This prevents double-execution if:
         // - Transaction was sent but DB update failed
         // - Transaction is still in mempool/processing
@@ -634,12 +641,6 @@ where
                 )
                 .await;
         }
-
-        // Step 4: Decode transaction to extract blockhash
-        let transaction = decode_solana_transaction(&tx)?;
-
-        // Step 5: Check if blockhash is expired
-        let blockhash_valid = self.is_blockhash_valid(&transaction, &tx.id).await?;
 
         if blockhash_valid {
             debug!(

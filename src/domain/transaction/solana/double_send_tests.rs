@@ -50,7 +50,18 @@ struct Chain {
     /// The node drops the transaction without an error.
     drop_transactions: bool,
     lookups_fail: bool,
+    /// Lands after the next query, in the last block that accepts its blockhash.
+    lands_after_query: Option<Signature>,
     jobs: Vec<TransactionCommand>,
+}
+
+impl Chain {
+    fn finish_query(&mut self) {
+        if let Some(signature) = self.lands_after_query.take() {
+            self.landed.push(signature);
+            self.valid_blockhashes.clear();
+        }
+    }
 }
 
 struct Harness {
@@ -189,7 +200,7 @@ fn provider(chain: &Arc<Mutex<Chain>>) -> MockSolanaProviderTrait {
     provider
         .expect_get_transaction_status()
         .returning(move |signature| {
-            let chain = state.lock().unwrap();
+            let mut chain = state.lock().unwrap();
             let result = if chain.lookups_fail {
                 Err(SolanaProviderError::RpcError("rate limited".into()))
             } else if chain.landed.contains(signature) {
@@ -199,6 +210,7 @@ fn provider(chain: &Arc<Mutex<Chain>>) -> MockSolanaProviderTrait {
                     signature.to_string(),
                 ))
             };
+            chain.finish_query();
             Box::pin(async { result })
         });
 
@@ -206,7 +218,9 @@ fn provider(chain: &Arc<Mutex<Chain>>) -> MockSolanaProviderTrait {
     provider
         .expect_is_blockhash_valid()
         .returning(move |blockhash, _| {
-            let valid = state.lock().unwrap().valid_blockhashes.contains(blockhash);
+            let mut chain = state.lock().unwrap();
+            let valid = chain.valid_blockhashes.contains(blockhash);
+            chain.finish_query();
             Box::pin(async move { Ok(valid) })
         });
 
@@ -434,6 +448,21 @@ async fn test_landed_transaction_is_not_failed_by_sent_timeout() {
         .worker
         .submit_transaction(harness.stored().await)
         .await;
+
+    harness.check_status().await.unwrap();
+
+    assert_eq!(harness.landed(), 1);
+    assert_eq!(harness.stored().await.status, TransactionStatus::Confirmed);
+}
+
+#[tokio::test]
+async fn test_transaction_that_lands_during_the_checks_is_not_failed() {
+    let harness = Harness::new(TransactionStatus::Sent).await;
+    let mut tx = harness.stored().await;
+    tx.created_at = (Utc::now() - Duration::minutes(SOLANA_SENT_TIMEOUT_MINUTES + 1)).to_rfc3339();
+    harness.repo.update(tx.id.clone(), tx).await.unwrap();
+    let signature = Signature::from_str(&harness.signature().await.unwrap()).unwrap();
+    harness.chain.lock().unwrap().lands_after_query = Some(signature);
 
     harness.check_status().await.unwrap();
 
