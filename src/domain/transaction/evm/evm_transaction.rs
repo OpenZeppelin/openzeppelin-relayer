@@ -13,9 +13,9 @@ use tracing::{debug, error, info, warn};
 use crate::{
     constants::{
         matches_known_transaction, ALREADY_SUBMITTED_PATTERNS, DEFAULT_EVM_GAS_LIMIT_ESTIMATION,
-        DEFAULT_EVM_STATUS_CHECK_RETRY_DELAY_SECONDS, EVM_MIN_AGE_FOR_RESUBMIT_SECONDS,
-        GAS_LIMIT_BUFFER_MULTIPLIER, MAXIMUM_TX_PAYLOADS, MAX_NONCE_TOO_HIGH_RETRIES,
-        NONCE_TOO_HIGH_PATTERNS,
+        DEFAULT_EVM_STATUS_CHECK_RETRY_DELAY_SECONDS, DEFAULT_GAS_LIMIT,
+        EVM_MIN_AGE_FOR_RESUBMIT_SECONDS, GAS_LIMIT_BUFFER_MULTIPLIER, MAXIMUM_TX_PAYLOADS,
+        MAX_NONCE_TOO_HIGH_RETRIES, NONCE_TOO_HIGH_PATTERNS,
     },
     domain::{
         evm::{has_signed_payload, is_noop, is_reprice_net_due, is_unsent, timestamp_not_before},
@@ -68,6 +68,18 @@ impl StoredSendOutcome {
             _ => Ok(tx),
         }
     }
+}
+
+// Only inspect a definite rejection. A contract revert can quote the same
+// text, so match the leading RPC reason, allowing a suffix with gas details.
+fn is_intrinsic_gas_rejection(error: &ProviderError) -> bool {
+    let ProviderError::RpcErrorCode { message, .. } = error else {
+        return false;
+    };
+    message
+        .split(':')
+        .next()
+        .is_some_and(|reason| reason.trim().eq_ignore_ascii_case("intrinsic gas too low"))
 }
 
 /// Metadata key that triggers nonce reconciliation in the status checker.
@@ -1048,6 +1060,42 @@ where
         })
     }
 
+    /// Arbitrum's L1 posting cost can outgrow the gas limit of a signed NOOP.
+    /// Estimate the self-transfer without its stale gas, fees or pending nonce.
+    async fn estimate_rejected_noop_gas(
+        &self,
+        data: &EvmTransactionData,
+    ) -> Result<u64, TransactionError> {
+        let request = EvmTransactionData {
+            chain_id: data.chain_id,
+            from: data.from.clone(),
+            to: data.to.clone(),
+            data: data.data.clone(),
+            value: data.value,
+            nonce: None,
+            gas_limit: None,
+            gas_price: None,
+            max_fee_per_gas: None,
+            max_priority_fee_per_gas: None,
+            raw: None,
+            hash: None,
+            signature: None,
+            speed: None,
+        };
+        let estimate = self.provider.estimate_gas(&request).await?;
+        let limit = estimate
+            .checked_mul(GAS_LIMIT_BUFFER_MULTIPLIER)
+            .map(|gas| gas / 100)
+            .ok_or_else(|| TransactionError::UnexpectedError("NOOP gas limit overflow".into()))?;
+        if estimate < DEFAULT_GAS_LIMIT || limit <= data.gas_limit.unwrap_or_default() {
+            return Err(TransactionError::UnexpectedError(format!(
+                "Arbitrum NOOP estimate {estimate} cannot safely replace rejected limit {:?}",
+                data.gas_limit
+            )));
+        }
+        Ok(limit)
+    }
+
     /// Estimates the gas limit for a transaction.
     ///
     /// # Arguments
@@ -1481,7 +1529,7 @@ where
             return Ok(tx);
         }
 
-        let evm_data = tx.network_data.get_evm_transaction_data()?;
+        let mut evm_data = tx.network_data.get_evm_transaction_data()?;
 
         // A job queued before `valid_until` can run after it. Neither a resend nor a
         // repriced copy may broadcast an expired transaction; the status checker
@@ -1541,6 +1589,13 @@ where
                             error = %e,
                             "node rejected stored bytes, repricing"
                         );
+                        if network.is_arbitrum()
+                            && is_noop(&evm_data)
+                            && is_intrinsic_gas_rejection(&e)
+                        {
+                            evm_data.gas_limit =
+                                Some(self.estimate_rejected_noop_gas(&evm_data).await?);
+                        }
                         probed = true;
                         released
                     }

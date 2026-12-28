@@ -47,6 +47,8 @@ type Worker = EvmRelayerTransaction<
 
 #[derive(Default)]
 struct Events {
+    noop_estimate: Option<Result<u64, ProviderError>>,
+    priced_limit: Option<u64>,
     signs: Vec<Vec<u8>>,
     sent: Vec<Vec<u8>>,
     jobs: Vec<TransactionCommand>,
@@ -176,6 +178,22 @@ impl Harness {
             .expect_find_by_nonce()
             .returning(move |relayer, nonce| block_on(r.find_by_nonce(relayer, nonce)));
         let mut provider = MockEvmProviderTrait::new();
+        let e = events.clone();
+        provider.expect_estimate_gas().returning(move |request| {
+            assert_eq!(request.to.as_ref(), Some(&request.from));
+            assert_eq!(request.value, U256::ZERO);
+            assert_eq!(request.data.as_deref(), Some("0x"));
+            assert!(request.gas_limit.is_none() && request.nonce.is_none());
+            assert!(request.gas_price.is_none() && request.max_fee_per_gas.is_none());
+            assert!(request.max_priority_fee_per_gas.is_none() && request.raw.is_none());
+            let result = e
+                .lock()
+                .unwrap()
+                .noop_estimate
+                .take()
+                .expect("unexpected gas estimate");
+            Box::pin(async move { result })
+        });
         let e = events.clone();
         provider.expect_get_balance().returning(move |_| {
             let balance = if e.lock().unwrap().low_balance {
@@ -395,8 +413,10 @@ impl Harness {
         let mut calc = MockPriceCalculatorTrait::new();
         let e = events.clone();
         calc.expect_calculate_bumped_gas_price()
-            .returning(move |_, _, _| {
-                let cap_hit = e.lock().unwrap().cap_hit;
+            .returning(move |data, _, _| {
+                let mut events = e.lock().unwrap();
+                events.priced_limit = data.gas_limit;
+                let cap_hit = events.cap_hit;
                 Box::pin(async move {
                     Ok(PriceParams {
                         is_min_bumped: Some(!cap_hit),
@@ -1839,6 +1859,140 @@ async fn legacy_submitted_cancel_signs_noop_on_first_resubmit() {
     assert_only_noop_bytes_sent(&h, &transfer_raw);
 }
 
+fn signed_noop() -> TransactionRepoModel {
+    let mut record = tx(TransactionStatus::Submitted);
+    let mut data = record.network_data.get_evm_transaction_data().unwrap();
+    data.to = Some(data.from.clone());
+    data.value = U256::from(0);
+    data.data = Some("0x".into());
+    data.gas_limit = Some(24_680);
+    data.raw = Some(signed_raw(&data, 50));
+    record.network_data = NetworkTransactionData::Evm(data);
+    record
+}
+
+/// A rejected Arbitrum NOOP keeps its nonce but needs a new posting-cost estimate.
+#[tokio::test]
+async fn rejected_arbitrum_noop_refreshes_gas_before_repricing() {
+    for (code, message) in [
+        (-32000, "intrinsic gas too low"),
+        (
+            -32003,
+            "intrinsic gas too low: gas 24680, minimum needed 28000",
+        ),
+    ] {
+        let h = Harness::new(signed_noop(), true, None).await;
+        h.age_payload(30).await;
+        let before = h.stored().await;
+        {
+            let mut events = h.events.lock().unwrap();
+            events.typed_error = Some(rpc_error(code, message));
+            events.noop_estimate = Some(Ok(28_000));
+        }
+        let after = h.worker.resubmit_transaction(before.clone()).await.unwrap();
+        let data = after.network_data.get_evm_transaction_data().unwrap();
+        assert_eq!(data.gas_limit, Some(30_800));
+        assert_eq!(data.nonce, Some(7));
+        assert_eq!(after.hashes, ["A", "H1"]);
+        assert_eq!(after.version, before.version + 3); // release, save, accept
+        let events = h.events.lock().unwrap();
+        assert_eq!(events.priced_limit, data.gas_limit);
+        assert_eq!(events.sent.len(), 2);
+        assert_eq!(events.sent[1], signed_raw(&data, 1));
+    }
+}
+
+#[tokio::test]
+async fn failed_arbitrum_noop_estimate_preserves_rejected_payload() {
+    for estimate in [Err(ProviderError::Timeout), Ok(0), Ok(21_000), Ok(u64::MAX)] {
+        let h = Harness::new(signed_noop(), true, None).await;
+        h.age_payload(30).await;
+        let before = h.stored().await;
+        {
+            let mut events = h.events.lock().unwrap();
+            events.typed_error = Some(rpc_error(-32000, "intrinsic gas too low"));
+            events.noop_estimate = Some(estimate);
+        }
+        assert!(h.worker.resubmit_transaction(before.clone()).await.is_err());
+        let after = h.stored().await;
+        assert_eq!(after.hashes, before.hashes);
+        assert_eq!(after.priced_at, before.priced_at);
+        assert_eq!(after.sent_at, before.sent_at);
+        let events = h.events.lock().unwrap();
+        assert!(events.signs.is_empty());
+        assert_eq!(events.sent.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn refreshed_noop_still_requires_sufficient_balance() {
+    let h = Harness::new(signed_noop(), true, None).await;
+    h.age_payload(30).await;
+    {
+        let mut events = h.events.lock().unwrap();
+        events.typed_error = Some(rpc_error(-32000, "intrinsic gas too low"));
+        events.noop_estimate = Some(Ok(28_000));
+        events.low_balance = true;
+    }
+    assert!(h
+        .worker
+        .resubmit_transaction(h.stored().await)
+        .await
+        .is_err());
+    assert_eq!(h.stored().await.hashes, ["A"]);
+    let events = h.events.lock().unwrap();
+    assert_eq!(events.priced_limit, Some(30_800));
+    assert!(events.signs.is_empty());
+    assert_eq!(events.sent.len(), 1);
+}
+
+#[tokio::test]
+async fn only_an_arbitrum_noop_intrinsic_gas_rejection_refreshes_gas() {
+    for (record, arbitrum, error, reprice) in [
+        (signed_noop(), true, ProviderError::Timeout, false),
+        (
+            signed_noop(),
+            true,
+            rpc_error(-32603, "intrinsic gas too low"),
+            false,
+        ),
+        (
+            signed_noop(),
+            true,
+            rpc_error(-32000, "execution reverted: intrinsic gas too low"),
+            true,
+        ),
+        (
+            signed_noop(),
+            false,
+            rpc_error(-32000, "intrinsic gas too low"),
+            true,
+        ),
+        (
+            tx(TransactionStatus::Submitted),
+            true,
+            rpc_error(-32000, "intrinsic gas too low"),
+            true,
+        ),
+    ] {
+        let original_limit = record
+            .network_data
+            .get_evm_transaction_data()
+            .unwrap()
+            .gas_limit;
+        let h = Harness::new(record, arbitrum, None).await;
+        h.age_payload(if arbitrum { 30 } else { 200 }).await;
+        h.events.lock().unwrap().typed_error = Some(error);
+        let result = h.worker.resubmit_transaction(h.stored().await).await;
+        assert_eq!(result.is_ok(), reprice);
+        let events = h.events.lock().unwrap();
+        assert_eq!(events.signs.len(), usize::from(reprice));
+        if reprice {
+            assert_eq!(events.priced_limit, original_limit);
+        }
+    }
+}
+
 /// A gap filler whose bytes match its NOOP fields stays deliverable.
 #[tokio::test]
 async fn signed_gap_filler_is_sent_as_stored() {
@@ -1862,19 +2016,21 @@ async fn signed_gap_filler_is_sent_as_stored() {
 async fn noop_past_payload_cap_resends_saved_bytes_without_signing() {
     let cap = 2 * crate::constants::MAXIMUM_TX_PAYLOADS;
     for saved in [cap, cap + 1] {
-        let mut record = tx(TransactionStatus::Submitted);
-        let mut data = record.network_data.get_evm_transaction_data().unwrap();
-        data.to = Some(data.from.clone());
-        data.value = U256::from(0);
-        data.data = Some("0x".into());
-        let raw = signed_raw(&data, 50);
-        data.raw = Some(raw.clone());
-        record.network_data = NetworkTransactionData::Evm(data);
+        let mut record = signed_noop();
+        let raw = record
+            .network_data
+            .get_evm_transaction_data()
+            .unwrap()
+            .raw
+            .unwrap();
         record.hashes = (1..saved).map(|i| format!("P{i}")).collect();
         record.hashes.push("A".into());
         let h = Harness::new(record, true, None).await;
         h.age_payload(30).await; // Arbitrum timer due, net not due.
         h.events.lock().unwrap().typed_error = Some(rpc_error(-32000, "intrinsic gas too low"));
+        if saved == cap {
+            h.events.lock().unwrap().noop_estimate = Some(Ok(24_680));
+        }
         let result = h.worker.resubmit_transaction(h.stored().await).await;
         let after = h.stored().await;
         assert_eq!(after.hashes.len(), cap + 1);
