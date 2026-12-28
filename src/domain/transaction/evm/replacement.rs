@@ -325,11 +325,12 @@ pub async fn calculate_replacement_price<PC: PriceCalculatorTrait>(
     }
 
     let gas_limit = U256::from(new_evm_data.gas_limit.unwrap_or(DEFAULT_GAS_LIMIT));
+    // Without a configured cap, market prices are not capped either
     let gas_price_cap = relayer
         .policies
         .get_evm_policy()
         .gas_price_cap
-        .unwrap_or(DEFAULT_EVM_GAS_PRICE_CAP);
+        .unwrap_or(u128::MAX);
 
     // For replacement transactions, we need to ensure the new price meets bump requirements
     // compared to the old transaction
@@ -820,6 +821,10 @@ mod tests {
         // The minimum bump is 104.5 gwei
         let below = create_relayer_with_gas_cap(104_499_999_999);
         let equal = create_relayer_with_gas_cap(104_500_000_000);
+        let mut uncapped = create_test_relayer();
+        if let RelayerNetworkPolicy::Evm(ref mut policy) = uncapped.policies {
+            policy.gas_price_cap = None;
+        }
 
         for old_tx in [old_legacy, old_eip1559] {
             let result =
@@ -830,10 +835,17 @@ mod tests {
                 Err(TransactionError::ValidationError(ref msg)) if msg.contains("gas price cap")
             ));
 
-            let result =
-                calculate_replacement_price(&old_tx, &old_tx, &equal, &price_calculator, false)
-                    .await;
-            assert!(result.is_ok());
+            for relayer in [&equal, &uncapped] {
+                let result = calculate_replacement_price(
+                    &old_tx,
+                    &old_tx,
+                    relayer,
+                    &price_calculator,
+                    false,
+                )
+                .await;
+                assert!(result.is_ok());
+            }
         }
     }
 
