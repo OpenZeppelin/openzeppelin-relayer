@@ -9,7 +9,7 @@ OpenZeppelin Relayer provides comprehensive support for EVM (Ethereum Virtual Ma
 ## Features
 
 - Advanced gas price management with EIP-1559 support
-- Dynamic gas limit estimation with fallback mechanisms
+- Dynamic gas limit estimation with automatic retries
 - Transaction replacement and acceleration
 - Multi-network support (Ethereum, Arbitrum, Optimism, BSC, Polygon, etc.)
 - Custom RPC endpoints with load balancing and failover
@@ -135,22 +135,17 @@ Enable or disable automatic gas limit estimation:
 
 When disabled, gas limits must be provided explicitly in transaction requests.
 
-The relayer uses a two-tier approach for gas limit estimation:
+With estimation enabled, the relayer calls `eth_estimateGas` for requests without a gas limit and adds a 10% buffer.
 
-1. **_Primary Method_**: Uses the RPC `estimate_gas` method to calculate gas requirements
-   - The estimated value is increased by 10% as a safety buffer
-   - Provides accurate estimates for most transaction types
-2. **_Fallback Method_**: When RPC estimation fails, default gas limits are applied based on transaction type:
-   - **_Simple ETH transfer_** (no data): 21,000 gas
-   - **_ERC20 transfer_** (`0xa9059cbb`): 65,000 gas
-   - **_ERC721/ERC20 transferFrom_** (`0x23b872dd`): 80,000 gas
-   - **_Complex contracts_** (all other function calls): 200,000 gas
+If estimation fails, the request stays `pending`. The relayer retries preparation without assigning a new nonce or signing the transaction. If the balance cannot cover the transaction value, the relayer marks the request `failed` immediately. Otherwise, preparation times out after about two minutes. At timeout the relayer checks the estimate again and includes any remaining error in `status_reason`.
 
-<Callout>
+A call that depends on an earlier transaction, such as a `transferFrom` after an `approve`, may fail estimation until that transaction is mined. Later requests can receive lower nonces while this call is pending. An explicit `gas_limit` skips estimation, so a reverting call can still consume gas on-chain.
 
-For advanced users working with complex transactions or custom contracts, it is recommended to include an explicit `gas_limit` parameter in the transaction request to ensure optimal gas usage and avoid estimation errors.
+#### Arbitrum NOOP Gas Limits
 
-</Callout>
+The relayer uses zero-value self-transfers (NOOPs) to fill nonce gaps or cancel transactions. Arbitrum's L1 data costs can change between estimation and submission. The relayer adds 10% to a successful NOOP estimate. If a gap-filling NOOP cannot afford the buffer, the relayer can use a fresh, unbuffered estimate after checking the balance again. Initial NOOP creation retains its internal fallback of 50,000 gas if estimation is unavailable.
+
+If the node rejects a stored, unsent NOOP with `intrinsic gas too low` during a resubmission probe, the relayer requests a fresh estimate before repricing. It only signs a replacement in that attempt if the buffered limit increases and the balance check passes. The replacement keeps the original nonce.
 
 #### Whitelist Receivers
 
