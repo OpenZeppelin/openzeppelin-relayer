@@ -2587,6 +2587,87 @@ fn arbitrum_one(status: TransactionStatus, noop: bool) -> TransactionRepoModel {
     record
 }
 
+#[test]
+fn intrinsic_gas_rejection_requires_a_definite_rpc_code() {
+    use super::super::is_intrinsic_gas_rejection;
+    let reason = "intrinsic gas too low";
+    assert!(is_intrinsic_gas_rejection(&rpc_error(-32003, reason)));
+    assert!(!is_intrinsic_gas_rejection(&rpc_error(-32603, reason)));
+    assert!(!is_intrinsic_gas_rejection(&ProviderError::Other(
+        reason.into()
+    )));
+}
+
+#[test]
+fn legacy_low_gas_hold_only_applies_to_sendable_states() {
+    use super::super::receipt_only;
+    let mut record = arbitrum_one(TransactionStatus::Pending, true);
+    let mut data = record.network_data.get_evm_transaction_data().unwrap();
+    data.gas_limit = Some(21_000);
+    record.network_data = NetworkTransactionData::Evm(data.clone());
+    record.sent_at = record.priced_at.clone();
+    for (status, held) in [
+        (TransactionStatus::Pending, false),
+        (TransactionStatus::Sent, true),
+        (TransactionStatus::Submitted, true),
+        (TransactionStatus::Mined, false),
+    ] {
+        record.status = status;
+        assert_eq!(receipt_only(&record, &data), held, "{:?}", record.status);
+    }
+}
+
+#[tokio::test]
+async fn arbitrum_one_missing_nonce_blocks_signed_payload() {
+    let mut record = arbitrum_one(TransactionStatus::Sent, false);
+    let mut data = record.network_data.get_evm_transaction_data().unwrap();
+    data.nonce = None;
+    record.network_data = NetworkTransactionData::Evm(data);
+    let h = Harness::new(record, true, None).await;
+    let before = h.stored().await;
+    let result = h.worker.submit_transaction(before.clone()).await;
+    assert!(
+        matches!(result, Err(crate::models::TransactionError::UnexpectedError(msg)) if msg == "Missing nonce for signed Arbitrum transaction")
+    );
+    assert_eq!(h.stored().await.version, before.version);
+    let events = h.events.lock().unwrap();
+    assert!(events.sent.is_empty() && events.signs.is_empty());
+}
+
+#[tokio::test]
+async fn arbitrum_one_reprice_below_base_fee_keeps_saved_payload() {
+    let h = Harness::new(arbitrum_one(TransactionStatus::Sent, false), true, None).await;
+    h.events.lock().unwrap().base_fee = Some(40_000_000_000);
+    let before = h.stored().await;
+    h.worker.resubmit_transaction(before.clone()).await.unwrap();
+    assert_eq!(h.stored().await.version, before.version);
+    let events = h.events.lock().unwrap();
+    assert_eq!(events.priced_limit, Some(21_000));
+    assert!(events.sent.is_empty() && events.signs.is_empty());
+}
+
+#[tokio::test]
+async fn signed_noop_without_fresh_estimate_cannot_lower_gas_to_fit_balance() {
+    let h = Harness::new(signed_noop(), true, None).await;
+    h.age_payload(30).await;
+    {
+        let mut events = h.events.lock().unwrap();
+        events.typed_error = Some(rpc_error(-32000, "transaction underpriced"));
+        events.low_balance = true;
+    }
+    let before = h.stored().await;
+    let result = h.worker.resubmit_transaction(before.clone()).await;
+    assert!(matches!(
+        result,
+        Err(crate::models::TransactionError::InsufficientBalance(_))
+    ));
+    assert_eq!(h.stored().await.hashes, before.hashes);
+    let events = h.events.lock().unwrap();
+    assert_eq!(events.priced_limit, Some(24_680));
+    assert_eq!(events.sent.len(), 1, "only the stored payload probe");
+    assert!(events.signs.is_empty());
+}
+
 #[tokio::test]
 async fn arbitrum_one_rejected_transfer_stays_held_until_receipt() {
     let h = Harness::new(arbitrum_one(TransactionStatus::Sent, false), true, None).await;

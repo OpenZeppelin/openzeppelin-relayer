@@ -577,6 +577,74 @@ async fn stalled_diagnostic_does_not_block_failure_or_nonce_repair() {
     );
 }
 
+#[tokio::test]
+async fn counter_failure_leaves_pending_transaction_unsigned_without_nonce() {
+    let repo = Arc::new(InMemoryTransactionRepository::new());
+    let tx = repo
+        .create(pending_tx(None, Duration::seconds(30)))
+        .await
+        .unwrap();
+    let mut counter = crate::repositories::MockTransactionCounterTrait::new();
+    counter
+        .expect_get_and_increment()
+        .times(1)
+        .returning(|_, _| {
+            Box::pin(async {
+                Err(RepositoryError::ConnectionError(
+                    "counter unavailable".into(),
+                ))
+            })
+        });
+    let jobs = Jobs::default();
+    let worker = evm(
+        repo.clone(),
+        Arc::new(counter),
+        provider(None),
+        MockSigner::new(),
+        &jobs,
+    );
+    let result = worker.prepare_transaction(tx).await;
+    assert!(
+        matches!(result, Err(crate::models::TransactionError::UnexpectedError(msg)) if msg.contains("counter unavailable"))
+    );
+    let (record, nonce) = stored(&repo).await;
+    assert_eq!(record.status, TransactionStatus::Pending);
+    assert_eq!(nonce, None);
+    assert!(record.hashes.is_empty());
+    assert!(jobs.health_hints.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn estimation_diagnostic_stands_alone_without_a_prior_reason() {
+    let mut tx = pending_tx(None, Duration::seconds(125));
+    let mut data = tx.network_data.get_evm_transaction_data().unwrap();
+    data.gas_limit = None;
+    tx.network_data = NetworkTransactionData::Evm(data);
+    let mut p = block_ok();
+    p.expect_estimate_gas()
+        .times(1)
+        .returning(|_| Box::pin(async { Err(crate::services::provider::ProviderError::Timeout) }));
+    let worker = evm(
+        Arc::new(InMemoryTransactionRepository::new()),
+        Arc::new(InMemoryTransactionCounter::new()),
+        p,
+        MockSigner::new(),
+        &Jobs::default(),
+    );
+    let reason = worker
+        .with_gas_estimation_error(&tx, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reason,
+        format!(
+            "Failed to estimate gas: {}",
+            crate::services::provider::ProviderError::Timeout
+        )
+    );
+}
+
 /// The timeout must show why the transaction was never prepared.
 #[tokio::test]
 async fn pending_timeout_without_gas_limit_reports_estimation_error() {

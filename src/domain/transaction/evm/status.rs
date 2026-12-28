@@ -954,8 +954,7 @@ where
         .await
         {
             Err(_) | Ok(Ok(_)) => return Ok(reason),
-            Ok(Err(TransactionError::UnexpectedError(msg))) => msg,
-            Ok(Err(e)) => e.to_string(),
+            Ok(Err(message)) => message,
         };
         Ok(Some(match reason {
             Some(reason) => format!("{reason} {error}"),
@@ -3127,15 +3126,15 @@ pub(super) mod tests {
         ) -> TransactionRepoModel {
             let mut tx = make_test_transaction(TransactionStatus::Pending);
             tx.created_at = (Utc::now() - Duration::minutes(3)).to_rfc3339();
-            if let NetworkTransactionData::Evm(ref mut evm_data) = tx.network_data {
-                evm_data.to = Some(evm_data.from.clone());
-                evm_data.value = U256::from(0);
-                evm_data.data = Some("0x".to_string());
-                evm_data.speed = Some(Speed::Fast);
-                evm_data.gas_limit = gas_limit;
-                evm_data.nonce = nonce;
-                assert!(is_noop(evm_data));
-            }
+            let mut evm_data = tx.network_data.get_evm_transaction_data().unwrap();
+            evm_data.to = Some(evm_data.from.clone());
+            evm_data.value = U256::from(0);
+            evm_data.data = Some("0x".to_string());
+            evm_data.speed = Some(Speed::Fast);
+            evm_data.gas_limit = gas_limit;
+            evm_data.nonce = nonce;
+            assert!(is_noop(&evm_data));
+            tx.network_data = NetworkTransactionData::Evm(evm_data);
             tx
         }
 

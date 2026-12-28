@@ -1210,15 +1210,13 @@ where
         &self,
         evm_data: &EvmTransactionData,
         relayer_policy: &RelayerEvmPolicy,
-    ) -> Result<u64, TransactionError> {
+    ) -> Result<u64, String> {
         if !relayer_policy
             .gas_limit_estimation
             .unwrap_or(DEFAULT_EVM_GAS_LIMIT_ESTIMATION)
         {
             warn!("gas limit estimation is disabled for relayer");
-            return Err(TransactionError::UnexpectedError(
-                "Gas limit estimation is disabled".to_string(),
-            ));
+            return Err("Gas limit estimation is disabled".to_string());
         }
 
         let estimated_gas = self.provider.estimate_gas(evm_data).await.map_err(|e| {
@@ -1226,7 +1224,7 @@ where
             let include_revert_data = relayer_policy
                 .include_revert_data
                 .unwrap_or(DEFAULT_EVM_INCLUDE_REVERT_DATA);
-            TransactionError::UnexpectedError(describe_estimation_error(&e, include_revert_data))
+            describe_estimation_error(&e, include_revert_data)
         })?;
 
         Ok(estimated_gas * GAS_LIMIT_BUFFER_MULTIPLIER / 100)
@@ -1333,7 +1331,7 @@ where
                         error = ?estimation_error,
                         "failed to estimate gas limit, will retry"
                     );
-                    return Err(estimation_error);
+                    return Err(TransactionError::UnexpectedError(estimation_error));
                 }
             }
         } else {
@@ -3867,11 +3865,7 @@ mod tests {
             .estimate_tx_gas_limit(&evm_data, &relayer.policies.get_evm_policy())
             .await;
 
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            TransactionError::UnexpectedError(_)
-        ));
+        assert_eq!(result.unwrap_err(), "Gas limit estimation is disabled");
     }
 
     #[tokio::test]
@@ -3994,11 +3988,7 @@ mod tests {
             .estimate_tx_gas_limit(&evm_data, &relayer.policies.get_evm_policy())
             .await;
 
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            TransactionError::UnexpectedError(_)
-        ));
+        assert!(result.unwrap_err().contains("RPC error"));
     }
 
     #[tokio::test]
