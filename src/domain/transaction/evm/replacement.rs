@@ -310,6 +310,8 @@ pub async fn calculate_replacement_price<PC: PriceCalculatorTrait>(
         return Ok(price_params);
     }
 
+    let gas_limit = U256::from(new_evm_data.gas_limit.unwrap_or(DEFAULT_GAS_LIMIT));
+
     // For replacement transactions, we need to ensure the new price meets bump requirements
     // compared to the old transaction
     let is_sufficient_bump = if use_legacy {
@@ -320,6 +322,9 @@ pub async fn calculate_replacement_price<PC: PriceCalculatorTrait>(
             if new_gas_price < min_required {
                 // Market price is too low, use minimum bump
                 price_params.gas_price = Some(min_required);
+                price_params.total_cost = price_params
+                    .total_cost
+                    .saturating_add(U256::from(min_required - new_gas_price) * gas_limit);
             }
             price_params.is_min_bumped = Some(true);
             true
@@ -338,6 +343,9 @@ pub async fn calculate_replacement_price<PC: PriceCalculatorTrait>(
             let min_required_priority = calculate_min_bump(old_priority);
             if new_max_fee < min_required {
                 price_params.max_fee_per_gas = Some(min_required);
+                price_params.total_cost = price_params
+                    .total_cost
+                    .saturating_add(U256::from(min_required - new_max_fee) * gas_limit);
             }
 
             if new_priority < min_required_priority {
@@ -380,6 +388,9 @@ mod tests {
         pub should_error: bool,
     }
 
+    // A total that is not price * gas limit + value, like one set by a network price handler
+    const MOCK_TOTAL_COST: u64 = 7;
+
     #[async_trait]
     impl PriceCalculatorTrait for MockPriceCalculator {
         async fn get_transaction_price_params(
@@ -397,7 +408,7 @@ mod tests {
                 max_priority_fee_per_gas: self.max_priority_fee_per_gas,
                 is_min_bumped: Some(false),
                 extra_fee: None,
-                total_cost: U256::ZERO,
+                total_cost: U256::from(MOCK_TOTAL_COST),
             })
         }
 
@@ -684,12 +695,14 @@ mod tests {
         let price_params = result.unwrap();
         assert_eq!(price_params.gas_price, Some(25_000_000_000));
         assert_eq!(price_params.is_min_bumped, Some(true));
+        assert_eq!(price_params.total_cost, U256::from(MOCK_TOTAL_COST));
     }
 
     #[tokio::test]
     async fn test_calculate_replacement_price_legacy_insufficient_market_price() {
         let old_tx = create_legacy_transaction_data();
-        let new_tx = create_legacy_transaction_data();
+        let mut new_tx = create_legacy_transaction_data();
+        new_tx.gas_limit = Some(100_000);
         let relayer = create_test_relayer();
 
         let price_calculator = MockPriceCalculator {
@@ -705,6 +718,10 @@ mod tests {
 
         let price_params = result.unwrap();
         assert_eq!(price_params.gas_price, Some(22_000_000_000)); // Should be bumped to minimum
+        assert_eq!(
+            price_params.total_cost,
+            U256::from(MOCK_TOTAL_COST + 4_000_000_000 * 100_000) // raised by 4 gwei
+        );
         assert_eq!(price_params.is_min_bumped, Some(true));
     }
 
@@ -728,6 +745,7 @@ mod tests {
         let price_params = result.unwrap();
         assert_eq!(price_params.max_fee_per_gas, Some(40_000_000_000));
         assert_eq!(price_params.is_min_bumped, Some(true));
+        assert_eq!(price_params.total_cost, U256::from(MOCK_TOTAL_COST));
     }
 
     #[tokio::test]
@@ -736,7 +754,8 @@ mod tests {
         old_tx.max_fee_per_gas = Some(30_000_000_000);
         old_tx.max_priority_fee_per_gas = Some(5_000_000_000);
 
-        let new_tx = create_eip1559_transaction_data();
+        let mut new_tx = create_eip1559_transaction_data();
+        new_tx.gas_limit = Some(100_000);
         let relayer = create_test_relayer();
 
         let price_calculator = MockPriceCalculator {
@@ -752,6 +771,10 @@ mod tests {
 
         let price_params = result.unwrap();
         assert_eq!(price_params.max_fee_per_gas, Some(33_000_000_000));
+        assert_eq!(
+            price_params.total_cost,
+            U256::from(MOCK_TOTAL_COST + 8_000_000_000 * 100_000) // raised by 8 gwei
+        );
 
         // Priority fee should also be bumped if old transaction had it
         let expected_priority_bump = calculate_min_bump(5_000_000_000); // 5.5 gwei
