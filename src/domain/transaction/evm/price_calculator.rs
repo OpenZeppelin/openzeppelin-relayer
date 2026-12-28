@@ -82,18 +82,16 @@ pub struct PriceParams {
 
 impl PriceParams {
     pub fn calculate_total_cost(&self, is_eip1559: bool, gas_limit: u64, value: U256) -> U256 {
-        match is_eip1559 {
-            true => {
-                U256::from(self.max_fee_per_gas.unwrap_or(0)) * U256::from(gas_limit)
-                    + value
-                    + self.extra_fee.unwrap_or(U256::ZERO)
-            }
-            false => {
-                U256::from(self.gas_price.unwrap_or(0)) * U256::from(gas_limit)
-                    + value
-                    + self.extra_fee.unwrap_or(U256::ZERO)
-            }
-        }
+        let price = if is_eip1559 {
+            self.max_fee_per_gas
+        } else {
+            self.gas_price
+        };
+        // Saturate so a very large value cannot wrap the total
+        U256::from(price.unwrap_or(0))
+            .saturating_mul(U256::from(gas_limit))
+            .saturating_add(value)
+            .saturating_add(self.extra_fee.unwrap_or(U256::ZERO))
     }
 }
 
@@ -606,8 +604,6 @@ where
         tx_data: &EvmTransactionData,
         mut price_params: PriceParams,
     ) -> Result<PriceParams, TransactionError> {
-        let is_eip1559 = tx_data.is_eip1559();
-
         // Apply price params handler if available
         if let Some(handler) = &self.price_params_handler {
             price_params = handler.handle_price_params(tx_data, price_params).await?;
@@ -617,6 +613,8 @@ where
         }
 
         if price_params.total_cost == U256::ZERO {
+            // Speed-only requests carry no fee fields, so check the computed prices
+            let is_eip1559 = price_params.max_fee_per_gas.is_some();
             price_params.total_cost = price_params.calculate_total_cost(
                 is_eip1559,
                 tx_data.gas_limit.unwrap_or(DEFAULT_GAS_LIMIT),
@@ -1640,6 +1638,108 @@ mod tests {
 
         let expected = U256::from(params.gas_price.unwrap()) * U256::from(gas_limit);
         assert_eq!(params.total_cost, expected);
+    }
+
+    #[tokio::test]
+    async fn test_total_cost_includes_gas_for_speed_only_eip1559() {
+        let mut mock_service = MockEvmGasPriceServiceTrait::new();
+        mock_service
+            .expect_get_prices_from_json_rpc()
+            .returning(|| {
+                Box::pin(async {
+                    Ok(GasPrices {
+                        legacy_prices: SpeedPrices::default(),
+                        max_priority_fee_per_gas: SpeedPrices {
+                            fast: 3_000_000_000,
+                            ..Default::default()
+                        },
+                        base_fee_per_gas: 50_000_000_000,
+                    })
+                })
+            });
+        mock_service.expect_network().return_const(EvmNetwork {
+            features: vec!["eip1559".to_string()],
+            ..create_mock_evm_network("mainnet")
+        });
+
+        let pc = PriceCalculator::new(mock_service, None);
+        let mut relayer = create_mock_relayer();
+        relayer.policies = RelayerNetworkPolicy::Evm(RelayerEvmPolicy {
+            gas_price_cap: Some(100_000_000_000),
+            ..Default::default()
+        });
+        let tx_data = EvmTransactionData {
+            gas_price: None,
+            speed: Some(Speed::Fast),
+            gas_limit: Some(100_000),
+            value: U256::from(5),
+            ..Default::default()
+        };
+
+        let params = pc
+            .get_transaction_price_params(&tx_data, &relayer)
+            .await
+            .unwrap();
+
+        assert_eq!(params.gas_price, None);
+        assert_eq!(params.max_fee_per_gas, Some(100_000_000_000));
+        assert_eq!(params.total_cost, U256::from(10_000_000_000_000_005u64));
+    }
+
+    #[tokio::test]
+    async fn test_total_cost_includes_gas_for_speed_only_legacy() {
+        let mut mock_service = MockEvmGasPriceServiceTrait::new();
+        mock_service
+            .expect_get_legacy_prices_from_json_rpc()
+            .returning(|| {
+                Box::pin(async {
+                    Ok(SpeedPrices {
+                        fast: 100_000_000_000,
+                        ..Default::default()
+                    })
+                })
+            });
+        mock_service
+            .expect_network()
+            .return_const(create_mock_evm_network("mainnet"));
+
+        let pc = PriceCalculator::new(mock_service, None);
+        let relayer = create_mock_relayer();
+        let tx_data = EvmTransactionData {
+            gas_price: None,
+            speed: Some(Speed::Fast),
+            gas_limit: Some(100_000),
+            value: U256::from(5),
+            ..Default::default()
+        };
+
+        let params = pc
+            .get_transaction_price_params(&tx_data, &relayer)
+            .await
+            .unwrap();
+
+        assert_eq!(params.gas_price, Some(100_000_000_000));
+        assert_eq!(params.max_fee_per_gas, None);
+        assert_eq!(params.total_cost, U256::from(10_000_000_000_000_005u64));
+    }
+
+    #[test]
+    fn test_calculate_total_cost_saturates() {
+        let price_params = PriceParams {
+            gas_price: Some(20_000_000_000),
+            max_fee_per_gas: Some(30_000_000_000),
+            max_priority_fee_per_gas: Some(2_000_000_000),
+            is_min_bumped: None,
+            extra_fee: None,
+            total_cost: U256::ZERO,
+        };
+
+        for is_eip1559 in [true, false] {
+            assert_eq!(
+                price_params.calculate_total_cost(is_eip1559, 100_000, U256::MAX),
+                U256::MAX
+            );
+        }
     }
 
     #[test]
