@@ -90,6 +90,43 @@ impl TransactionCounterTrait for RedisTransactionCounter {
         Ok(value)
     }
 
+    async fn try_reserve_head(
+        &self,
+        relayer_id: &str,
+        address: &str,
+        head: u64,
+    ) -> Result<bool, RepositoryError> {
+        let next = head
+            .checked_add(1)
+            .ok_or_else(|| RepositoryError::InvalidData("Nonce overflow".into()))?;
+        if relayer_id.is_empty() || address.is_empty() {
+            return Err(RepositoryError::InvalidData(
+                "Missing nonce counter identity".into(),
+            ));
+        }
+        let mut conn = self
+            .get_connection(self.connections.primary(), "try_reserve_head")
+            .await?;
+        // Compare canonical decimals as strings, as in sync_floor. A separate
+        // GET and INCR would let two concurrent prepares reserve adjacent slots.
+        const RESERVE_HEAD: &str = r#"
+            local cur = redis.call('GET', KEYS[1])
+            local head = ARGV[1]
+            if cur and (#cur > #head or (#cur == #head and cur > head)) then
+                return 0
+            end
+            redis.call('SET', KEYS[1], ARGV[2])
+            return 1
+        "#;
+        redis::Script::new(RESERVE_HEAD)
+            .key(self.counter_key(relayer_id, address))
+            .arg(head)
+            .arg(next)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(|e| self.map_redis_error(e, "try_reserve_head"))
+    }
+
     async fn get_and_increment(
         &self,
         relayer_id: &str,
@@ -404,6 +441,22 @@ mod tests {
 
         RedisTransactionCounter::new(connections, prefix.to_string())
             .expect("Failed to create Redis transaction counter")
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn concurrent_head_reservations_only_advance_once() {
+        let repo = setup_test_repo().await;
+        let id = Uuid::new_v4().to_string();
+        let (a, b) = tokio::join!(
+            repo.try_reserve_head(&id, "sender", 9),
+            repo.try_reserve_head(&id, "sender", 9)
+        );
+        assert_ne!(a.unwrap(), b.unwrap());
+        assert!(!repo.try_reserve_head(&id, "sender", 8).await.unwrap());
+        assert_eq!(repo.get(&id, "sender").await.unwrap(), Some(10));
+        assert!(repo.try_reserve_head(&id, "sender", 12).await.unwrap());
+        assert_eq!(repo.get(&id, "sender").await.unwrap(), Some(13));
     }
 
     #[tokio::test]

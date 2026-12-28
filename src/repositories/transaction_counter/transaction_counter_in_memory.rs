@@ -31,6 +31,26 @@ impl TransactionCounterTrait for InMemoryTransactionCounter {
             .map(|n| *n))
     }
 
+    async fn try_reserve_head(
+        &self,
+        relayer_id: &str,
+        address: &str,
+        head: u64,
+    ) -> Result<bool, RepositoryError> {
+        let next = head
+            .checked_add(1)
+            .ok_or_else(|| RepositoryError::InvalidData("Nonce overflow".into()))?;
+        let mut slot = self
+            .store
+            .entry((relayer_id.to_owned(), address.to_owned()))
+            .or_insert(head);
+        if *slot > head {
+            return Ok(false);
+        }
+        *slot = next;
+        Ok(true)
+    }
+
     async fn get_and_increment(
         &self,
         relayer_id: &str,

@@ -946,13 +946,16 @@ where
         if evm_data.gas_limit.is_some() {
             return Ok(reason);
         }
-        let error = match self
-            .estimate_tx_gas_limit(&evm_data, &self.relayer().policies.get_evm_policy())
-            .await
+        // Leave time for the guarded failure write and any nonce repair.
+        let error = match tokio::time::timeout(
+            StdDuration::from_secs(2),
+            self.estimate_tx_gas_limit(&evm_data, &self.relayer().policies.get_evm_policy()),
+        )
+        .await
         {
-            Ok(_) => return Ok(reason),
-            Err(TransactionError::UnexpectedError(msg)) => msg,
-            Err(e) => e.to_string(),
+            Err(_) | Ok(Ok(_)) => return Ok(reason),
+            Ok(Err(TransactionError::UnexpectedError(msg))) => msg,
+            Ok(Err(e)) => e.to_string(),
         };
         Ok(Some(match reason {
             Some(reason) => format!("{reason} {error}"),
@@ -1434,6 +1437,10 @@ where
             return Ok(tx);
         }
 
+        // Ambiguous legacy sends and definite rejections still need receipt
+        // checks. A breaker or nonce hint alone cannot decide their outcome.
+        let held = super::receipt_only(&tx, &tx.network_data.get_evm_transaction_data()?);
+        let context = context.filter(|_| !held);
         // 1.1. Check if circuit breaker should force finalization
         // Skip circuit breaker for NOOP transactions - they're already safe (just clearing nonce)
         // and should be handled by normal status logic which will eventually resolve them.
@@ -1493,7 +1500,7 @@ where
         let nonce_used_seen = has_nonce_used_seen(&tx);
         // Continue the observation window on ordinary status jobs too.
         let mut receipt = None;
-        if has_recovery_hint || nonce_used_seen {
+        if !held && (has_recovery_hint || nonce_used_seen) {
             match self.reconcile_tx_nonce_state(&mut tx).await? {
                 NonceReconcile::Handled(recovered_tx) => return Ok(*recovered_tx),
                 NonceReconcile::Receipt(found) => receipt = Some(found),
@@ -1516,6 +1523,19 @@ where
             relayer_id = %tx.relayer_id,
             "transaction status check completed"
         );
+
+        if matches!(
+            status,
+            TransactionStatus::Sent | TransactionStatus::Submitted
+        ) {
+            if held {
+                return Ok(tx);
+            }
+            if super::refresh_required(&tx) {
+                self.send_noop_resubmit_job(&tx).await?;
+                return Ok(tx);
+            }
+        }
 
         // 2.1. Reload transaction from DB if status changed
         // This ensures we have fresh data if check_transaction_status triggered a recovery
@@ -1914,7 +1934,8 @@ where
         {
             return Ok(false);
         }
-        if tx.status == TransactionStatus::Sent
+        if super::receipt_only(tx, &evm_data)
+            || tx.status == TransactionStatus::Sent
             || !tx
                 .hashes
                 .iter()

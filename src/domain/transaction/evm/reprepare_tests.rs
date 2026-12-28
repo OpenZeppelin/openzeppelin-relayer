@@ -237,6 +237,14 @@ impl TransactionCounterTrait for PausingCounter {
     async fn get(&self, r: &str, a: &str) -> Result<Option<u64>, RepositoryError> {
         self.inner.get(r, a).await
     }
+    async fn try_reserve_head(
+        &self,
+        relayer_id: &str,
+        address: &str,
+        head: u64,
+    ) -> Result<bool, RepositoryError> {
+        self.inner.try_reserve_head(relayer_id, address, head).await
+    }
     async fn get_and_increment(&self, r: &str, a: &str) -> Result<u64, RepositoryError> {
         if !self.after_increment {
             self.reached.notify_one();
@@ -531,6 +539,42 @@ async fn pending_timeout_with_nonce_heals() {
         vec![Some("7".to_string())]
     );
     assert_eq!(jobs.request.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn stalled_diagnostic_does_not_block_failure_or_nonce_repair() {
+    let repo = Arc::new(InMemoryTransactionRepository::new());
+    let jobs = Jobs::default();
+    let mut tx = pending_tx(Some(7), Duration::seconds(125));
+    if let NetworkTransactionData::Evm(ref mut data) = tx.network_data {
+        data.gas_limit = None;
+    }
+    repo.create(tx.clone()).await.unwrap();
+    let mut provider = block_ok();
+    provider
+        .expect_estimate_gas()
+        .times(1)
+        .returning(|_| Box::pin(std::future::pending()));
+    let worker = evm(
+        repo,
+        Arc::new(InMemoryTransactionCounter::new()),
+        provider,
+        MockSigner::new(),
+        &jobs,
+    );
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        worker.handle_pending_state(tx),
+    )
+    .await
+    .expect("diagnostic blocked the status write")
+    .unwrap();
+    assert_eq!(result.status, TransactionStatus::Failed);
+    assert!(result.status_reason.unwrap().contains("Pending state"));
+    assert_eq!(
+        *jobs.health_hints.lock().unwrap(),
+        vec![Some("7".to_string())]
+    );
 }
 
 /// The timeout must show why the transaction was never prepared.

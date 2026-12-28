@@ -93,13 +93,27 @@ impl TryFrom<NetworkRepoModel> for EvmNetwork {
                         ))
                     })?;
                 }
+                // File imports do not replace existing network records. Apply the
+                // Arbitrum One profile on read, without rewriting stored RPCs or policies.
+                let mut tags = common.tags.clone().unwrap_or_default();
+                if chain_id == crate::constants::ARBITRUM_ONE_CHAIN_ID {
+                    for tag in [
+                        ARBITRUM_BASED_TAG,
+                        ROLLUP_TAG,
+                        crate::constants::NO_MEMPOOL_TAG,
+                    ] {
+                        if !tags.iter().any(|t| t == tag) {
+                            tags.push(tag.to_owned());
+                        }
+                    }
+                }
                 Ok(EvmNetwork {
                     network: common.network.clone(),
                     rpc_urls: common.rpc_urls.clone().unwrap_or_default(),
                     explorer_urls: common.explorer_urls.clone(),
                     average_blocktime_ms,
                     is_testnet: common.is_testnet.unwrap_or(false),
-                    tags: common.tags.clone().unwrap_or_default(),
+                    tags,
                     chain_id,
                     required_confirmations,
                     status_check_initial_delay_seconds: evm_config
@@ -238,6 +252,23 @@ mod tests {
             symbol: Some("ETH".to_string()),
             gas_price_cache: None,
         }
+    }
+
+    #[test]
+    fn arbitrum_one_restores_missing_tags_on_read() {
+        let mut config = create_test_evm_config();
+        config.common.tags = None;
+        config.chain_id = Some(137);
+        let polygon = EvmNetwork::try_from(repo_model(config.clone())).unwrap();
+        assert!(polygon.tags.is_empty());
+
+        config.chain_id = Some(42161);
+        let network = EvmNetwork::try_from(repo_model(config.clone())).unwrap();
+        assert!(network.is_arbitrum() && network.is_rollup() && network.lacks_mempool());
+        config.common.tags = Some(vec!["custom".into(), ROLLUP_TAG.into()]);
+        let restored = EvmNetwork::try_from(repo_model(config)).unwrap();
+        assert_eq!(restored.tags.len(), 4);
+        assert_eq!(restored.tags[0], "custom");
     }
 
     fn repo_model(config: EvmNetworkConfig) -> NetworkRepoModel {

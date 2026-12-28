@@ -137,15 +137,19 @@ When disabled, gas limits must be provided explicitly in transaction requests.
 
 With estimation enabled, the relayer calls `eth_estimateGas` for requests without a gas limit and adds a 10% buffer.
 
-If estimation fails, the request stays `pending`. The relayer retries preparation without assigning a new nonce or signing the transaction. If the balance cannot cover the transaction value, the relayer marks the request `failed` immediately. Otherwise, preparation times out after about two minutes. At timeout the relayer checks the estimate again and includes any remaining error in `status_reason`.
+If estimation fails, the request stays `pending`. The relayer retries preparation without assigning a new nonce or signing the transaction. If the balance cannot cover the transaction value, the relayer marks the request `failed` immediately. Otherwise, preparation times out after about two minutes. At timeout the relayer allows up to two seconds for a diagnostic estimate. If it returns an error, the relayer includes it in `status_reason`.
 
 A call that depends on an earlier transaction, such as a `transferFrom` after an `approve`, may fail estimation until that transaction is mined. Later requests can receive lower nonces while this call is pending. An explicit `gas_limit` skips estimation, so a reverting call can still consume gas on-chain.
 
-#### Arbitrum NOOP Gas Limits
+#### Arbitrum delivery
 
-The relayer uses zero-value self-transfers (NOOPs) to fill nonce gaps or cancel transactions. Arbitrum's L1 data costs can change between estimation and submission. The relayer adds 10% to a successful NOOP estimate. If a gap-filling NOOP cannot afford the buffer, the relayer can use a fresh, unbuffered estimate after checking the balance again. Initial NOOP creation retains its internal fallback of 50,000 gas if estimation is unavailable.
+The relayer uses zero-value self-transfers (NOOPs) to fill nonce gaps or cancel transactions. Arbitrum's L1 data costs can change between estimation and submission. The relayer adds 10% to a successful NOOP estimate. If the buffer is unaffordable during preparation, the relayer checks whether a fresh, unbuffered estimate fits the available balance. A user's explicit self-transfer limit stays unchanged.
 
-If the node rejects a stored, unsent NOOP with `intrinsic gas too low` during a resubmission probe, the relayer requests a fresh estimate before repricing. It only signs a replacement in that attempt if the buffered limit increases and the balance check passes. The replacement keeps the original nonce.
+On Arbitrum One (chain ID 42161), the worker requires a valid estimate for internal NOOPs. It refreshes the estimate for queued gap fillers and before signing replacements. It checks the base fee and configured price cap and reserves only the current on-chain nonce. Other requests wait for the head to advance and remain subject to the preparation timeout.
+
+A definite `intrinsic gas too low` response to stored NOOP bytes permits one higher, re-estimated replacement at the same nonce. A rejected user transaction, a non-increasing replacement limit or a rejection of the repriced payload stops automatic delivery. Timeouts and generic RPC errors do not establish rejection.
+
+The relayer continues checking current and historical receipts while a transaction is held. This also applies to legacy unversioned submitted records without a send time and active Arbitrum One NOOPs at or below 21,000 gas. Reconcile the signed hashes and account nonce before any manual recovery. A hold can block later nonces.
 
 #### Whitelist Receivers
 

@@ -1,3 +1,5 @@
+pub const ARBITRUM_ONE_CHAIN_ID: u64 = 42161;
+
 /// Network tag constants for EVM networks
 pub const NO_MEMPOOL_TAG: &str = "no-mempool";
 pub const ARBITRUM_BASED_TAG: &str = "arbitrum-based";
