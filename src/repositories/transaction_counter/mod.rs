@@ -51,6 +51,12 @@ pub trait TransactionCounterTrait {
 
     /// Reserve only the observed chain head. A concurrent allocation or a
     /// stale head must leave the counter unchanged. Never rewind a counter.
+    /// Returns `Ok(true)` after reserving the head or `Ok(false)` if the
+    /// counter is already ahead.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on nonce overflow or a repository failure.
     async fn try_reserve_head(
         &self,
         relayer_id: &str,

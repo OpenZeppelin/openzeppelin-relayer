@@ -56,20 +56,33 @@ pub(super) fn noop_estimate_request(data: &EvmTransactionData) -> EvmTransaction
     }
 }
 
+/// Both limits come from one RPC response. Avoid rounding a buffered limit
+/// back down or asking a second provider for a potentially different estimate.
+pub(super) struct NoopGasEstimate {
+    pub plain: u64,
+    pub buffered: u64,
+}
+
+impl NoopGasEstimate {
+    fn new(plain: u64) -> Result<Self, TransactionError> {
+        if plain < DEFAULT_GAS_LIMIT {
+            return Err(TransactionError::UnexpectedError(
+                "Invalid Arbitrum gas estimate".into(),
+            ));
+        }
+        let buffered = plain
+            .checked_mul(GAS_LIMIT_BUFFER_MULTIPLIER)
+            .ok_or_else(|| TransactionError::UnexpectedError("Gas estimate overflow".into()))?
+            / 100;
+        Ok(Self { plain, buffered })
+    }
+}
+
 pub(super) async fn estimate_arbitrum_noop_gas<P: EvmProviderTrait>(
     provider: &P,
     data: &EvmTransactionData,
-) -> Result<u64, TransactionError> {
-    let estimate = provider.estimate_gas(&noop_estimate_request(data)).await?;
-    if estimate < DEFAULT_GAS_LIMIT {
-        return Err(TransactionError::UnexpectedError(
-            "Invalid Arbitrum gas estimate".into(),
-        ));
-    }
-    estimate
-        .checked_mul(crate::constants::GAS_LIMIT_BUFFER_MULTIPLIER)
-        .map(|gas| gas / 100)
-        .ok_or_else(|| TransactionError::UnexpectedError("Gas estimate overflow".into()))
+) -> Result<NoopGasEstimate, TransactionError> {
+    NoopGasEstimate::new(provider.estimate_gas(&noop_estimate_request(data)).await?)
 }
 
 // Only an internal NOOP can be re-estimated after a rejection. Persist the
@@ -98,12 +111,19 @@ pub(super) fn receipt_only(tx: &TransactionRepoModel, data: &EvmTransactionData)
                 tx.status,
                 TransactionStatus::Sent | TransactionStatus::Submitted
             ) && is_noop(data)
+                && (tx.version == 0 || tx.noop_count.unwrap_or_default() > 0)
                 && data.gas_limit.is_some_and(|gas| gas <= DEFAULT_GAS_LIMIT)))
 }
 
 /// Updates an existing transaction to be a "noop" transaction (transaction to self with zero value and no data)
 /// This is commonly used for cancellation and replacement transactions
-/// For Arbitrum networks, uses eth_estimateGas to account for L1 + L2 costs
+/// On Arbitrum, estimates gas for L1 posting and L2 execution.
+///
+/// # Errors
+///
+/// Arbitrum One requires a provider and a successful estimate. Invalid or
+/// overflowing estimates fail on all Arbitrum networks. Discard the mutated
+/// data on error, as the original signed payload has already been removed.
 pub async fn make_noop<P: EvmProviderTrait>(
     evm_data: &mut EvmTransactionData,
     network: &EvmNetwork,
@@ -126,7 +146,11 @@ pub async fn make_noop<P: EvmProviderTrait>(
                 "Arbitrum One NOOPs require a gas estimate".into(),
             )
         })?;
-        evm_data.gas_limit = Some(estimate_arbitrum_noop_gas(provider, evm_data).await?);
+        evm_data.gas_limit = Some(
+            estimate_arbitrum_noop_gas(provider, evm_data)
+                .await?
+                .buffered,
+        );
     } else if network.is_arbitrum() {
         // For Arbitrum networks, try to estimate gas to account for L1 + L2 costs
         if let Some(provider) = provider {
@@ -135,12 +159,7 @@ pub async fn make_noop<P: EvmProviderTrait>(
                 .await
             {
                 Ok(estimated_gas) => {
-                    // Buffer the estimate, since the L1 data fee can rise before the noop lands,
-                    // and ensure it's at least the default minimum
-                    evm_data.gas_limit = Some(
-                        (estimated_gas.saturating_mul(GAS_LIMIT_BUFFER_MULTIPLIER) / 100)
-                            .max(DEFAULT_GAS_LIMIT),
-                    );
+                    evm_data.gas_limit = Some(NoopGasEstimate::new(estimated_gas)?.buffered);
                 }
                 Err(e) => {
                     // If estimation fails, fall back to a conservative estimate
@@ -628,6 +647,21 @@ mod tests {
         let result = make_noop(&mut evm_data, &network, None::<&MockEvmProviderTrait>).await;
         assert!(result.is_err());
         assert!(evm_data.raw.is_none() && evm_data.signature.is_none());
+    }
+
+    #[tokio::test]
+    async fn nova_rejects_overflow_instead_of_storing_an_underestimate() {
+        let mut provider = MockEvmProviderTrait::new();
+        provider
+            .expect_estimate_gas()
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(u64::MAX) }));
+        let mut data = EvmTransactionData {
+            chain_id: 42170,
+            ..Default::default()
+        };
+        let result = make_noop(&mut data, &create_arbitrum_nova_network(), Some(&provider)).await;
+        assert!(result.is_err());
     }
 
     #[tokio::test]

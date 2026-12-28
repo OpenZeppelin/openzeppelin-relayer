@@ -1170,6 +1170,35 @@ where
         .await
     }
 
+    fn can_use_plain_limit(data: &EvmTransactionData, limit: u64) -> bool {
+        // Active 21k Arbitrum One NOOPs are receipt-only. Never create one.
+        (data.chain_id != ARBITRUM_ONE_CHAIN_ID || limit > DEFAULT_GAS_LIMIT)
+            && data.gas_limit.is_some_and(|current| limit < current)
+    }
+
+    /// A lower limit changes the total cost. Run every pricing and balance
+    /// check again, including the minimum balance reserve, before signing.
+    async fn checked_resubmission_price(
+        &self,
+        data: &EvmTransactionData,
+    ) -> Result<Option<PriceParams>, TransactionError> {
+        let arbitrum_one = data.chain_id == ARBITRUM_ONE_CHAIN_ID;
+        let price = self
+            .price_calculator
+            .calculate_bumped_gas_price(data, self.relayer(), is_noop(data) && !arbitrum_one)
+            .await?;
+        if arbitrum_one && !self.arbitrum_fee_viable(&price).await? {
+            return Ok(None);
+        }
+        if price.is_min_bumped != Some(true) {
+            warn!(relayer_id = %self.relayer().id, price_params = ?price,
+                "bumped gas price does not meet minimum requirement, skipping resubmission");
+            return Ok(None);
+        }
+        self.ensure_sufficient_balance(price.total_cost).await?;
+        Ok(Some(price))
+    }
+
     /// Estimates the gas limit for a transaction.
     ///
     /// # Arguments
@@ -1260,9 +1289,11 @@ where
             && evm_data.raw.is_none()
             && evm_data.signature.is_none()
             && is_noop(&evm_data);
+        let mut plain_limit = None;
         if gap_filler {
-            evm_data.gas_limit =
-                Some(super::estimate_arbitrum_noop_gas(&self.provider, &evm_data).await?);
+            let estimate = super::estimate_arbitrum_noop_gas(&self.provider, &evm_data).await?;
+            evm_data.gas_limit = Some(estimate.buffered);
+            plain_limit = Some(estimate.plain);
         } else if evm_data.gas_limit.is_none() {
             match self
                 .estimate_tx_gas_limit(&evm_data, &relayer.policies.get_evm_policy())
@@ -1360,21 +1391,17 @@ where
         if matches!(balance_check, Err(TransactionError::InsufficientBalance(_)))
             && tx.noop_count.unwrap_or_default() > 0
             && is_noop(&evm_data)
-            && self.is_arbitrum_network(&tx).await
+            && (gap_filler || self.is_arbitrum_network(&tx).await)
         {
-            let estimate = self
-                .provider
-                .estimate_gas(&super::noop_estimate_request(&evm_data))
-                .await
-                .map_err(|e| {
-                    TransactionError::UnexpectedError(format!("Failed to estimate gas: {e}"))
-                })?;
-            if estimate < DEFAULT_GAS_LIMIT {
-                return Err(TransactionError::UnexpectedError(
-                    "Invalid NOOP gas estimate".into(),
-                ));
-            }
-            if evm_data.gas_limit.is_some_and(|limit| estimate < limit) {
+            let estimate = match plain_limit {
+                Some(limit) => limit,
+                None => {
+                    super::estimate_arbitrum_noop_gas(&self.provider, &evm_data)
+                        .await?
+                        .plain
+                }
+            };
+            if Self::can_use_plain_limit(&evm_data, estimate) {
                 evm_data.gas_limit = Some(estimate);
                 price_params = self
                     .price_calculator
@@ -1745,6 +1772,8 @@ where
             return outcome.finish(tx);
         }
 
+        let previous_limit = evm_data.gas_limit.unwrap_or_default();
+        let mut plain_limit = None;
         let mut probed = false;
         let tx = if resend_unsent && !refresh {
             let network_model = self
@@ -1782,13 +1811,14 @@ where
                             && is_noop(&evm_data)
                             && super::is_intrinsic_gas_rejection(&e)
                         {
-                            let limit =
+                            let estimate =
                                 super::estimate_arbitrum_noop_gas(&self.provider, &evm_data)
                                     .await?;
-                            if limit <= evm_data.gas_limit.unwrap_or_default() {
+                            if estimate.buffered <= previous_limit {
                                 return Err(e.into());
                             }
-                            evm_data.gas_limit = Some(limit);
+                            evm_data.gas_limit = Some(estimate.buffered);
+                            plain_limit = Some(estimate.plain);
                         }
                         probed = true;
                         released
@@ -1800,13 +1830,14 @@ where
             tx
         };
 
-        let noop = is_noop(&evm_data);
-        if arbitrum_one && noop && tx.noop_count.unwrap_or_default() > 0 {
-            let limit = super::estimate_arbitrum_noop_gas(&self.provider, &evm_data).await?;
-            if super::refresh_required(&tx) && limit <= evm_data.gas_limit.unwrap_or_default() {
+        let recorded_noop = is_noop(&evm_data) && tx.noop_count.unwrap_or_default() > 0;
+        if arbitrum_one && recorded_noop {
+            let estimate = super::estimate_arbitrum_noop_gas(&self.provider, &evm_data).await?;
+            if super::refresh_required(&tx) && estimate.buffered <= previous_limit {
                 return self.record_gas_rejection(&tx, &evm_data, false).await;
             }
-            evm_data.gas_limit = Some(limit);
+            evm_data.gas_limit = Some(estimate.buffered);
+            plain_limit = Some(estimate.plain);
         }
         if arbitrum_one && evm_data.speed.is_some() {
             // A stored quote takes precedence over speed in the price calculator.
@@ -1815,29 +1846,34 @@ where
             evm_data.max_priority_fee_per_gas = None;
         }
         let repriced = async {
-            // Calculate bumped gas price
-            // Arbitrum One replacements must still respect the relayer fee cap.
-            let bumped_price_params = self
-                .price_calculator
-                .calculate_bumped_gas_price(&evm_data, self.relayer(), noop && !arbitrum_one)
-                .await?;
-
-            if arbitrum_one && !self.arbitrum_fee_viable(&bumped_price_params).await? {
+            let price = match self.checked_resubmission_price(&evm_data).await {
+                Err(error @ TransactionError::InsufficientBalance(_)) if recorded_noop => {
+                    let limit = match plain_limit {
+                        Some(limit) => limit,
+                        // Cancellation and expiry can persist an unsigned, buffered
+                        // NOOP before this job runs. Never guess its plain cost.
+                        None if !signed && self.is_arbitrum_network(&tx).await => {
+                            super::estimate_arbitrum_noop_gas(&self.provider, &evm_data)
+                                .await?
+                                .plain
+                        }
+                        None => return Err(error),
+                    };
+                    // A signed candidate may already have been rejected at its
+                    // previous limit. Only unsigned conversions may go lower.
+                    if (signed && limit <= previous_limit)
+                        || !Self::can_use_plain_limit(&evm_data, limit)
+                    {
+                        return Err(error);
+                    }
+                    evm_data.gas_limit = Some(limit);
+                    self.checked_resubmission_price(&evm_data).await?
+                }
+                result => result?,
+            };
+            let Some(bumped_price_params) = price else {
                 return Ok(None);
-            }
-            if !bumped_price_params.is_min_bumped.is_some_and(|b| b) {
-                warn!(
-                    tx_id = %tx.id,
-                    relayer_id = %tx.relayer_id,
-                    price_params = ?bumped_price_params,
-                    "bumped gas price does not meet minimum requirement, skipping resubmission"
-                );
-                return Ok(None);
-            }
-
-            // Validate the relayer has sufficient balance
-            self.ensure_sufficient_balance(bumped_price_params.total_cost)
-                .await?;
+            };
 
             // Create new transaction data with bumped gas price
             let updated_evm_data = evm_data.with_price_params(bumped_price_params);

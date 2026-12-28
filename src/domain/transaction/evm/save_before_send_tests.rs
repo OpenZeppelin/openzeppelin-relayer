@@ -67,6 +67,9 @@ struct Events {
     cancel_in_send: bool,
     cap_hit: bool,
     low_balance: bool,
+    // With this fixture, price and balance are both in gas units at 1 wei/gas.
+    gas_budget: Option<u64>,
+    quoted_limits: Vec<u64>,
     receipt_error: bool,
     /// The on-chain nonce; 7 (the record's nonce, unused) when unset.
     chain_nonce: Option<u64>,
@@ -197,7 +200,10 @@ impl Harness {
         });
         let e = events.clone();
         provider.expect_get_balance().returning(move |_| {
-            let balance = if e.lock().unwrap().low_balance {
+            let events = e.lock().unwrap();
+            let balance = if let Some(budget) = events.gas_budget {
+                U256::from(budget)
+            } else if events.low_balance {
                 U256::ZERO
             } else {
                 U256::from(10u128.pow(19))
@@ -424,6 +430,17 @@ impl Harness {
                 }
                 let mut events = e.lock().unwrap();
                 events.priced_limit = data.gas_limit;
+                if events.gas_budget.is_some() {
+                    let limit = data.gas_limit.unwrap();
+                    events.quoted_limits.push(limit);
+                    return Box::pin(async move {
+                        Ok(PriceParams {
+                            gas_price: Some(1),
+                            total_cost: U256::from(limit),
+                            ..price()
+                        })
+                    });
+                }
                 let cap_hit = events.cap_hit;
                 Box::pin(async move {
                     Ok(PriceParams {
@@ -1950,7 +1967,7 @@ async fn refreshed_noop_still_requires_sufficient_balance() {
         .is_err());
     assert_eq!(h.stored().await.hashes, ["A"]);
     let events = h.events.lock().unwrap();
-    assert_eq!(events.priced_limit, Some(30_800));
+    assert_eq!(events.priced_limit, Some(28_000)); // Even the plain estimate failed.
     assert!(events.signs.is_empty());
     assert_eq!(events.sent.len(), 1);
 }
@@ -2769,4 +2786,106 @@ async fn arbitrum_one_probe_refreshes_once_and_keeps_the_nonce() {
     assert_eq!(data.gas_limit, Some(30_800));
     assert!(result.sent_at.is_some());
     assert_eq!(h.events.lock().unwrap().sent.len(), 2);
+}
+
+/// Exercise conversion and the queued worker separately, as they run in production.
+#[tokio::test]
+async fn converted_noop_rechecks_affordability_before_signing() {
+    for (chain, cancel) in [(42161, true), (42161, false), (42170, true)] {
+        let mut record = arbitrum_one(TransactionStatus::Sent, false);
+        if let NetworkTransactionData::Evm(ref mut data) = record.network_data {
+            data.chain_id = chain;
+        }
+        if !cancel {
+            record.valid_until = Some((Utc::now() - Duration::seconds(1)).to_rfc3339());
+        }
+        let h = Harness::new(record, true, None).await;
+        h.events.lock().unwrap().noop_estimate = Some(Ok(35_000));
+        if cancel {
+            h.worker.cancel_transaction(h.stored().await).await.unwrap();
+        } else {
+            h.cycle().await;
+        }
+        let before = h.stored().await;
+        let unsigned = before.network_data.get_evm_transaction_data().unwrap();
+        assert_eq!(unsigned.gas_limit, Some(38_500));
+        assert!(unsigned.raw.is_none());
+        {
+            let mut events = h.events.lock().unwrap();
+            assert!(matches!(
+                events.jobs.as_slice(),
+                [TransactionCommand::Resubmit]
+            ));
+            events.gas_budget = Some(36_000);
+            events.noop_estimate = Some(Ok(35_500));
+        }
+        h.run_job(TransactionCommand::Resubmit).await;
+        let after = h.stored().await;
+        let data = after.network_data.get_evm_transaction_data().unwrap();
+        assert_eq!(data.gas_limit, Some(35_500));
+        assert_eq!(data.nonce, Some(7));
+        assert_eq!(after.hashes, ["A", "H1"]);
+        let events = h.events.lock().unwrap();
+        let buffered = if chain == 42161 { 39_050 } else { 38_500 };
+        assert_eq!(events.quoted_limits, [buffered, 35_500]);
+        assert_eq!(events.sent, [signed_raw(&data, 1)]);
+    }
+}
+
+#[tokio::test]
+async fn unsigned_noop_still_requires_balance_and_reserve() {
+    let h = Harness::new(arbitrum_one(TransactionStatus::Sent, false), true, None).await;
+    h.events.lock().unwrap().noop_estimate = Some(Ok(35_000));
+    h.worker.cancel_transaction(h.stored().await).await.unwrap();
+    {
+        let mut events = h.events.lock().unwrap();
+        events.gas_budget = Some(35_000);
+        events.noop_estimate = Some(Ok(35_000));
+    }
+    let before = h.stored().await;
+    assert!(h.worker.resubmit_transaction(before.clone()).await.is_err());
+    assert_eq!(h.stored().await.hashes, before.hashes);
+    let e = h.events.lock().unwrap();
+    assert_eq!(e.quoted_limits, [38_500, 35_000]);
+    assert!(e.sent.is_empty() && e.signs.is_empty());
+}
+
+#[tokio::test]
+async fn rejected_noop_can_only_fall_back_above_the_rejected_limit() {
+    for (estimate, affordable) in [(24_680, false), (25_000, true)] {
+        let h = Harness::new(arbitrum_one(TransactionStatus::Sent, true), true, None).await;
+        h.age_payload(30).await;
+        {
+            let mut e = h.events.lock().unwrap();
+            e.typed_error = Some(rpc_error(-32000, "intrinsic gas too low"));
+            e.noop_estimate = Some(Ok(estimate));
+            e.gas_budget = Some(26_000);
+        }
+        let result = h.worker.resubmit_transaction(h.stored().await).await;
+        assert_eq!(result.is_ok(), affordable);
+        let e = h.events.lock().unwrap();
+        if affordable {
+            assert_eq!(e.quoted_limits, [27_500, 25_000]);
+            assert_eq!(e.signs.len(), 1);
+        } else {
+            assert_eq!(e.quoted_limits, [27_148]);
+            assert!(e.signs.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn versioned_user_self_transfer_is_not_a_legacy_gap_filler() {
+    let mut record = arbitrum_one(TransactionStatus::Sent, true);
+    record.noop_count = None;
+    if let NetworkTransactionData::Evm(ref mut data) = record.network_data {
+        data.gas_limit = Some(21_000);
+        data.raw = Some(signed_raw(data, 50));
+    }
+    let h = Harness::new(record, true, None).await;
+    h.age_payload(10).await; // Versioned write, unlike an imported legacy record.
+    h.run_job(TransactionCommand::Submit).await;
+    let events = h.events.lock().unwrap();
+    assert!(events.signs.is_empty());
+    assert_eq!(events.sent.len(), 1);
 }
