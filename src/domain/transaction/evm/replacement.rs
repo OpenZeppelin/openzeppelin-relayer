@@ -182,7 +182,7 @@ pub fn validate_explicit_price_bump(
     }
 
     // Calculate total cost
-    let gas_limit = old_evm_data.gas_limit;
+    let gas_limit = new_evm_data.gas_limit.or(old_evm_data.gas_limit);
     let value = new_evm_data.value;
     let is_eip1559 = price_params.max_fee_per_gas.is_some();
 

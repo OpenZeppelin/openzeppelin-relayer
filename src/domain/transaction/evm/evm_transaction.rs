@@ -959,6 +959,15 @@ where
         if !holds_unused_nonce(tx) {
             return;
         }
+        // A failed gap filler must not immediately enqueue its own replacement
+        // while funds are low. A later blocked request can request a debounced scan.
+        if tx.status == TransactionStatus::Failed
+            && tx.noop_count.is_some()
+            && tx.is_canceled != Some(true)
+            && matches!(&tx.network_data, NetworkTransactionData::Evm(data) if is_noop(data))
+        {
+            return;
+        }
         if let Err(e) = self.schedule_relayer_nonce_health_job(tx).await {
             error!(
                 tx_id = %tx.id,
@@ -1378,7 +1387,10 @@ where
             }
         }
 
-        // set the gas price
+        // A failed signing attempt can leave a reserved nonce and a stale quote.
+        if evm_data.nonce.is_some() {
+            clear_arbitrum_speed_quote(&mut evm_data);
+        }
         let mut price_params: PriceParams = self
             .price_calculator
             .get_transaction_price_params(&evm_data, relayer)
@@ -1859,12 +1871,7 @@ where
             evm_data.gas_limit = Some(estimate.buffered);
             plain_limit = Some(estimate.plain);
         }
-        if arbitrum_one && evm_data.speed.is_some() {
-            // A stored quote takes precedence over speed in the price calculator.
-            evm_data.gas_price = None;
-            evm_data.max_fee_per_gas = None;
-            evm_data.max_priority_fee_per_gas = None;
-        }
+        clear_arbitrum_speed_quote(&mut evm_data);
         let repriced = async {
             let price = match self.checked_resubmission_price(&evm_data).await {
                 Err(error @ TransactionError::InsufficientBalance(_)) if recorded_noop => {
@@ -2186,8 +2193,16 @@ where
             TransactionError::NetworkConfiguration(format!("Failed to convert network model: {e}"))
         })?;
 
-        // First, create updated EVM data without price parameters
-        let updated_evm_data = EvmTransactionData::for_replacement(&old_evm_data, &new_evm_request);
+        let mut updated_evm_data =
+            EvmTransactionData::for_replacement(&old_evm_data, &new_evm_request);
+        // The replacement builder inherits speed and drops fees. On Arbitrum One
+        // a later signing retry must never reprice an explicit replacement.
+        if old_evm_data.chain_id == ARBITRUM_ONE_CHAIN_ID && new_evm_request.speed.is_none() {
+            updated_evm_data.speed = None;
+            updated_evm_data.gas_price = new_evm_request.gas_price;
+            updated_evm_data.max_fee_per_gas = new_evm_request.max_fee_per_gas;
+            updated_evm_data.max_priority_fee_per_gas = new_evm_request.max_priority_fee_per_gas;
+        }
 
         // Then determine pricing strategy and calculate price parameters using the updated data
         let price_params = super::replacement::determine_replacement_pricing(
@@ -2307,25 +2322,24 @@ pub type DefaultEvmTransaction = EvmRelayerTransaction<
     TransactionCounterRepositoryStorage,
     PriceCalculator<EvmGasPriceService<EvmProvider>>,
 >;
+
+/// Stored fees take precedence over speed in the calculator. Discard only
+/// derived quotes on the working copy, preserving user-specified fees.
+fn clear_arbitrum_speed_quote(data: &mut EvmTransactionData) {
+    if data.chain_id == ARBITRUM_ONE_CHAIN_ID && data.speed.is_some() {
+        data.gas_price = None;
+        data.max_fee_per_gas = None;
+        data.max_priority_fee_per_gas = None;
+    }
+}
+
 /// A final record that was never sent but holds a nonce leaves a gap.
-///
-/// A failed gap-fill NOOP is skipped: healing it creates the next NOOP at the
-/// same nonce, which fails the same way (for example, while the relayer has no
-/// funds). The gap-ahead detector catches the gap later.
 fn holds_unused_nonce(tx: &TransactionRepoModel) -> bool {
-    let Ok(data) = tx.network_data.get_evm_transaction_data() else {
-        return false;
-    };
-    let failed_gap_fill_noop = tx.status == TransactionStatus::Failed
-        && tx.noop_count.is_some()
-        && tx.is_canceled != Some(true)
-        && is_noop(&data);
     matches!(
         tx.status,
         TransactionStatus::Failed | TransactionStatus::Canceled
-    ) && !failed_gap_fill_noop
-        && tx.sent_at.is_none()
-        && data.nonce.is_some()
+    ) && tx.sent_at.is_none()
+        && matches!(&tx.network_data, NetworkTransactionData::Evm(data) if data.nonce.is_some())
 }
 
 #[cfg(test)]

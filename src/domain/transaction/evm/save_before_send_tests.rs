@@ -130,6 +130,18 @@ impl Harness {
         rollup: bool,
         pause_sign: Option<(Arc<Notify>, Arc<Notify>)>,
     ) -> Self {
+        let mut calc = MockPriceCalculatorTrait::new();
+        calc.expect_get_transaction_price_params()
+            .returning(|_, _| Box::pin(async { Ok(price()) }));
+        Self::with_pricing(initial, rollup, pause_sign, calc).await
+    }
+
+    async fn with_pricing(
+        initial: TransactionRepoModel,
+        rollup: bool,
+        pause_sign: Option<(Arc<Notify>, Arc<Notify>)>,
+        mut calc: MockPriceCalculatorTrait,
+    ) -> Self {
         let repo = Arc::new(InMemoryTransactionRepository::new());
         let relayer_id = initial.relayer_id.clone();
         repo.create(initial).await.unwrap();
@@ -449,7 +461,6 @@ impl Harness {
         network
             .expect_get_by_name()
             .returning(move |_, _| Ok(Some(model())));
-        let mut calc = MockPriceCalculatorTrait::new();
         let e = events.clone();
         calc.expect_calculate_bumped_gas_price()
             .returning(move |data, _, force| {
@@ -478,8 +489,6 @@ impl Harness {
                     })
                 })
             });
-        calc.expect_get_transaction_price_params()
-            .returning(|_, _| Box::pin(async { Ok(price()) }));
         let worker = Worker::new(
             RelayerRepoModel {
                 id: relayer_id,
@@ -2880,6 +2889,202 @@ fn unprepared_arbitrum_transfer() -> TransactionRepoModel {
     record.hashes.clear();
     record.priced_at = None;
     record
+}
+
+#[tokio::test]
+async fn arbitrum_presign_retry_refreshes_only_speed_quotes_at_the_reserved_nonce() {
+    use crate::{
+        domain::evm::PriceCalculator,
+        models::{EvmNetwork, RelayerEvmPolicy, RelayerNetworkPolicy},
+        services::evm_gas_price::{GasPrices, MockEvmGasPriceServiceTrait, SpeedPrices},
+    };
+    for (legacy, speed) in [(false, true), (true, true), (false, false), (true, false)] {
+        // Recreate the durable Pending record left by a failed signing attempt.
+        let mut record = unprepared_arbitrum_transfer();
+        record.priced_at = Some(Utc::now().to_rfc3339());
+        let mut data = record.network_data.get_evm_transaction_data().unwrap();
+        data.nonce = Some(7);
+        data.speed = Some(Speed::Fast);
+        data.gas_price = legacy.then_some(30);
+        data.max_fee_per_gas = (!legacy).then_some(30);
+        data.max_priority_fee_per_gas = (!legacy).then_some(1);
+        record.network_data = NetworkTransactionData::Evm(data);
+
+        let mut gas = MockEvmGasPriceServiceTrait::new();
+        gas.expect_network()
+            .return_const(EvmNetwork::try_from(create_test_no_mempool_network_model()).unwrap());
+        gas.expect_get_prices_from_json_rpc()
+            .times(usize::from(speed && !legacy))
+            .returning(|| {
+                Box::pin(async {
+                    Ok(GasPrices {
+                        base_fee_per_gas: 40,
+                        max_priority_fee_per_gas: SpeedPrices {
+                            fast: 1,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                })
+            });
+        gas.expect_get_legacy_prices_from_json_rpc()
+            .times(usize::from(speed && legacy))
+            .returning(|| {
+                Box::pin(async {
+                    Ok(SpeedPrices {
+                        fast: 50,
+                        ..Default::default()
+                    })
+                })
+            });
+        let calculator = Arc::new(PriceCalculator::new(gas, None));
+        let mut calc = MockPriceCalculatorTrait::new();
+        calc.expect_get_transaction_price_params()
+            .returning(move |data, relayer| {
+                let calculator = calculator.clone();
+                let data = data.clone();
+                let mut relayer = relayer.clone();
+                relayer.policies = RelayerNetworkPolicy::Evm(RelayerEvmPolicy {
+                    gas_price_cap: Some(100),
+                    eip1559_pricing: Some(!legacy),
+                    ..Default::default()
+                });
+                Box::pin(async move {
+                    calculator
+                        .get_transaction_price_params(&data, &relayer)
+                        .await
+                })
+            });
+        let h = Harness::with_pricing(record, true, None, calc).await;
+        if !speed {
+            // A replacement may switch from speed pricing to an explicit fee.
+            // Its new limit, not the old 21,000, determines affordability.
+            let explicit = || {
+                NetworkTransactionRequest::Evm(EvmTransactionRequest {
+                    to: Some("0x0000000000000000000000000000000000000003".into()),
+                    gas_limit: Some(35_000),
+                    gas_price: legacy.then_some(30),
+                    max_fee_per_gas: (!legacy).then_some(30),
+                    max_priority_fee_per_gas: (!legacy).then_some(1),
+                    ..Default::default()
+                })
+            };
+            h.events.lock().unwrap().gas_budget = Some(30 * 21_000);
+            let err = h
+                .worker
+                .replace_transaction(h.stored().await, explicit())
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                crate::models::TransactionError::InsufficientBalance(_)
+            ));
+            h.events.lock().unwrap().gas_budget = None;
+            let replaced = h
+                .worker
+                .replace_transaction(h.stored().await, explicit())
+                .await
+                .unwrap();
+            let explicit_data = replaced.network_data.get_evm_transaction_data().unwrap();
+            assert!(explicit_data.speed.is_none());
+            assert_eq!(explicit_data.gas_limit, Some(35_000));
+        }
+        h.events.lock().unwrap().base_fee = Some(40);
+        let result = h
+            .worker
+            .prepare_transaction(h.stored().await)
+            .await
+            .unwrap();
+        let priced = result.network_data.get_evm_transaction_data().unwrap();
+        assert_eq!(priced.nonce, Some(7));
+        assert_eq!(h.events.lock().unwrap().signs.len(), usize::from(speed));
+        if speed {
+            assert_eq!(result.status, TransactionStatus::Sent);
+            assert_eq!(
+                priced.gas_price.or(priced.max_fee_per_gas),
+                Some(if legacy { 50 } else { 100 })
+            );
+        } else {
+            assert_eq!(result.status, TransactionStatus::Pending);
+            assert_eq!(priced.gas_price.or(priced.max_fee_per_gas), Some(30));
+        }
+    }
+}
+
+#[tokio::test]
+async fn later_request_rechecks_a_failed_arbitrum_gap_filler_after_funding() {
+    use crate::repositories::TransactionCounterTrait;
+    let mut filler = arbitrum_one(TransactionStatus::Pending, true);
+    filler.relayer_id = "refunded-gap".into();
+    if let NetworkTransactionData::Evm(data) = &mut filler.network_data {
+        data.raw = None;
+        data.hash = None;
+    }
+    filler.hashes.clear();
+    let h = Harness::new(filler, true, None).await;
+    let relayer = h.worker.relayer();
+    h.counter
+        .set(&relayer.id, &relayer.address, 8)
+        .await
+        .unwrap();
+    {
+        let mut events = h.events.lock().unwrap();
+        events.low_balance = true;
+        events.noop_estimate = Some(Ok(32_000));
+    }
+    let failed = h
+        .worker
+        .prepare_transaction(h.stored().await)
+        .await
+        .unwrap();
+    assert_eq!(failed.status, TransactionStatus::Failed);
+    // Do not create an immediate loop while the account is empty.
+    assert_eq!(h.events.lock().unwrap().health, 0);
+    h.events.lock().unwrap().low_balance = false;
+    let mut request = unprepared_arbitrum_transfer();
+    request.id = "next".into();
+    request.relayer_id = relayer.id.clone();
+    let request = h.repo.create(request).await.unwrap();
+    for _ in 0..2 {
+        let pending = h.worker.prepare_transaction(request.clone()).await.unwrap();
+        assert_eq!(pending.status, TransactionStatus::Pending);
+    }
+    assert_eq!(
+        h.counter.get(&relayer.id, &relayer.address).await.unwrap(),
+        Some(8)
+    );
+    let events = h.events.lock().unwrap();
+    assert_eq!(events.health, 1);
+    assert_eq!(events.last_health_hint, None);
+    assert!(events.signs.is_empty() && events.sent.is_empty());
+}
+
+#[tokio::test]
+async fn arbitrum_cancel_estimate_failure_preserves_original_for_retry() {
+    let h = Harness::new(arbitrum_one(TransactionStatus::Sent, false), true, None).await;
+    let before = h.stored().await;
+    h.events.lock().unwrap().noop_estimate = Some(Err(ProviderError::Other("timeout".into())));
+    assert!(h.worker.cancel_transaction(before.clone()).await.is_err());
+    let after = h.stored().await;
+    assert_eq!(after.version, before.version);
+    let data = after.network_data.get_evm_transaction_data().unwrap();
+    assert_eq!(
+        data.raw,
+        before.network_data.get_evm_transaction_data().unwrap().raw
+    );
+    assert_eq!(data.nonce, Some(7));
+    assert!(!is_noop(&data));
+    assert!(h.events.lock().unwrap().jobs.is_empty());
+    h.events.lock().unwrap().noop_estimate = Some(Ok(35_000));
+    h.worker.cancel_transaction(after).await.unwrap();
+    let data = h
+        .stored()
+        .await
+        .network_data
+        .get_evm_transaction_data()
+        .unwrap();
+    assert!(is_noop(&data) && data.raw.is_none());
+    assert_eq!(data.nonce, Some(7));
 }
 
 #[tokio::test]
