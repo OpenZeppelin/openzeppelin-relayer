@@ -3102,10 +3102,10 @@ mod tests {
             "New fee payer should be first"
         );
 
-        // Account ordering: fee_payer first, then other writable signers sorted by pubkey, then readonly signers, then writable non-signers, then program IDs
-        // Collect the expected writable signers (excluding fee_payer) and sort by pubkey
+        // The SDK orders remaining writable signers by Pubkey. Base58 strings
+        // can have different lengths and sort in a different order.
         let mut other_writable_signers = [fee_payer.pubkey(), signer1.pubkey()];
-        other_writable_signers.sort_by_key(|a| a.to_string());
+        other_writable_signers.sort_unstable();
 
         // Expected order: new_fee_payer, then sorted other writable signers, then readonly signers, then non-signers, then program IDs
         assert_eq!(
