@@ -275,6 +275,20 @@ fn validate_price_bump_requirements(
     Ok(())
 }
 
+/// Rejects a minimum bump above the gas price cap. Lowering it to the cap would
+/// give a price that is too low to replace the old transaction.
+fn ensure_min_bump_within_cap(
+    min_required: u128,
+    gas_price_cap: u128,
+) -> Result<(), TransactionError> {
+    if min_required > gas_price_cap {
+        return Err(TransactionError::ValidationError(format!(
+            "Minimum replacement gas price {min_required} exceeds gas price cap {gas_price_cap}"
+        )));
+    }
+    Ok(())
+}
+
 /// Calculates replacement pricing with fresh market rates.
 ///
 /// # Arguments
@@ -311,6 +325,11 @@ pub async fn calculate_replacement_price<PC: PriceCalculatorTrait>(
     }
 
     let gas_limit = U256::from(new_evm_data.gas_limit.unwrap_or(DEFAULT_GAS_LIMIT));
+    let gas_price_cap = relayer
+        .policies
+        .get_evm_policy()
+        .gas_price_cap
+        .unwrap_or(DEFAULT_EVM_GAS_PRICE_CAP);
 
     // For replacement transactions, we need to ensure the new price meets bump requirements
     // compared to the old transaction
@@ -321,6 +340,7 @@ pub async fn calculate_replacement_price<PC: PriceCalculatorTrait>(
             let min_required = calculate_min_bump(old_gas_price);
             if new_gas_price < min_required {
                 // Market price is too low, use minimum bump
+                ensure_min_bump_within_cap(min_required, gas_price_cap)?;
                 price_params.gas_price = Some(min_required);
                 price_params.total_cost = price_params
                     .total_cost
@@ -342,6 +362,7 @@ pub async fn calculate_replacement_price<PC: PriceCalculatorTrait>(
             let min_required = calculate_min_bump(old_max_fee);
             let min_required_priority = calculate_min_bump(old_priority);
             if new_max_fee < min_required {
+                ensure_min_bump_within_cap(min_required, gas_price_cap)?;
                 price_params.max_fee_per_gas = Some(min_required);
                 price_params.total_cost = price_params
                     .total_cost
@@ -780,6 +801,40 @@ mod tests {
         let expected_priority_bump = calculate_min_bump(5_000_000_000); // 5.5 gwei
         let capped_priority = expected_priority_bump.min(33_000_000_000); // Capped at max_fee
         assert_eq!(price_params.max_priority_fee_per_gas, Some(capped_priority));
+    }
+
+    #[tokio::test]
+    async fn test_calculate_replacement_price_min_bump_respects_gas_price_cap() {
+        let mut old_legacy = create_legacy_transaction_data();
+        old_legacy.gas_price = Some(95_000_000_000);
+        let mut old_eip1559 = create_eip1559_transaction_data();
+        old_eip1559.max_fee_per_gas = Some(95_000_000_000);
+
+        let price_calculator = MockPriceCalculator {
+            gas_price: Some(80_000_000_000),
+            max_fee_per_gas: Some(80_000_000_000),
+            max_priority_fee_per_gas: Some(3_000_000_000),
+            should_error: false,
+        };
+
+        // The minimum bump is 104.5 gwei
+        let below = create_relayer_with_gas_cap(104_499_999_999);
+        let equal = create_relayer_with_gas_cap(104_500_000_000);
+
+        for old_tx in [old_legacy, old_eip1559] {
+            let result =
+                calculate_replacement_price(&old_tx, &old_tx, &below, &price_calculator, false)
+                    .await;
+            assert!(matches!(
+                result,
+                Err(TransactionError::ValidationError(ref msg)) if msg.contains("gas price cap")
+            ));
+
+            let result =
+                calculate_replacement_price(&old_tx, &old_tx, &equal, &price_calculator, false)
+                    .await;
+            assert!(result.is_ok());
+        }
     }
 
     #[tokio::test]
