@@ -615,10 +615,10 @@ where
         }
 
         if price_params.total_cost == U256::ZERO {
-            // Speed-based requests have no fee fields. Price the final quote
-            // after any network-specific adjustments and caps.
+            // Speed-only requests carry no fee fields, so check the computed prices
+            let is_eip1559 = price_params.max_fee_per_gas.is_some();
             price_params.total_cost = price_params.calculate_total_cost(
-                price_params.max_fee_per_gas.is_some(),
+                is_eip1559,
                 tx_data.gas_limit.unwrap_or(DEFAULT_GAS_LIMIT),
                 U256::from(tx_data.value),
             );
