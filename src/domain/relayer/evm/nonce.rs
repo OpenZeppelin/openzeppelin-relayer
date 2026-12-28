@@ -304,6 +304,7 @@ where
         );
 
         let mut filled = 0;
+        let mut first_error = None;
         for nonce in &gaps {
             // Race guard — another instance may have filled this gap
             if self.find_active_tx_for_nonce(*nonce).await?.is_some() {
@@ -325,6 +326,11 @@ where
                         error = %e,
                         "failed to create gap-filling NOOP, continuing with remaining gaps"
                     );
+                    // A missing estimate leaves no record for status checks to
+                    // retry. Finish the scan, then let the health queue retry.
+                    if self.network.id() == crate::constants::ARBITRUM_ONE_CHAIN_ID {
+                        first_error.get_or_insert(e);
+                    }
                 }
             }
         }
@@ -336,7 +342,7 @@ where
             "nonce gap resolution complete"
         );
 
-        Ok(filled)
+        first_error.map_or(Ok(filled), Err)
     }
 
     /// Trims the empty head of the nonce counter down to on-chain reality.
@@ -1069,6 +1075,88 @@ mod tests {
 
         let result = relayer.resolve_nonce_gaps(None).await.unwrap();
         assert_eq!(result, 0);
+    }
+
+    #[tokio::test]
+    async fn arbitrum_health_retries_failed_estimate_without_recreating_filled_gaps() {
+        let (mut provider, rr, mut networks, mut txs, mut jobs, signer, mut counter) =
+            setup_mocks();
+        let mut network = create_test_evm_network();
+        network.chain_id = 42161;
+        let mut model = create_test_network_model();
+        if let crate::models::NetworkConfigData::Evm(config) = &mut model.config {
+            config.chain_id = Some(network.id());
+        }
+        networks
+            .expect_get_by_name()
+            .returning(move |_, _| Ok(Some(model.clone())));
+        provider
+            .expect_get_transaction_count()
+            .returning(|_| Box::pin(ready(Ok(5))));
+        counter
+            .expect_get()
+            .returning(|| Box::pin(ready(Ok(Some(8)))));
+        counter
+            .expect_sync_floor()
+            .returning(|floor| Box::pin(ready(Ok(floor))));
+        let mut estimates = [
+            Err(crate::services::provider::ProviderError::Timeout),
+            Ok(30_000),
+            Ok(32_000),
+        ]
+        .into_iter();
+        provider
+            .expect_estimate_gas()
+            .times(3)
+            .returning(move |_| Box::pin(ready(estimates.next().unwrap())));
+        let created = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let saved = created.clone();
+        txs.expect_get_nonce_occupancy().returning(move |_, _, _| {
+            let owned = saved.lock().unwrap();
+            Ok(vec![
+                (5, None),
+                (6, (!owned.is_empty()).then_some(TransactionStatus::Pending)),
+                (7, Some(TransactionStatus::Sent)),
+            ])
+        });
+        txs.expect_find_by_nonce_on_primary()
+            .returning(|_, _| Ok(None));
+        let saved = created.clone();
+        txs.expect_create().times(2).returning(move |tx| {
+            let data = tx.network_data.get_evm_transaction_data().unwrap();
+            saved
+                .lock()
+                .unwrap()
+                .push((data.nonce.unwrap(), data.gas_limit.unwrap()));
+            Ok(tx)
+        });
+        jobs.expect_produce_transaction_request_job()
+            .times(2)
+            .returning(|_, _| Box::pin(ready(Ok(()))));
+        jobs.expect_produce_check_transaction_status_job()
+            .times(2)
+            .returning(|_, _| Box::pin(ready(Ok(()))));
+        let relayer = EvmRelayer::new(
+            create_test_relayer(),
+            signer,
+            provider,
+            network,
+            Arc::new(rr),
+            Arc::new(networks),
+            Arc::new(txs),
+            Arc::new(counter),
+            Arc::new(jobs),
+        )
+        .unwrap();
+        let action = HashMap::from([(
+            HEALTH_CHECK_ACTION_KEY.to_string(),
+            HEALTH_CHECK_ACTION_NONCE_HEALTH.to_string(),
+        )]);
+        let error = relayer.handle_health_action(&action).await.unwrap_err();
+        assert!(error.to_string().contains("Failed to create NOOP data"));
+        assert_eq!(*created.lock().unwrap(), [(6, 33_000)]);
+        assert!(relayer.handle_health_action(&action).await.unwrap());
+        assert_eq!(*created.lock().unwrap(), [(6, 33_000), (5, 35_200)]);
     }
 
     #[tokio::test]

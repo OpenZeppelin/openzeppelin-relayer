@@ -57,6 +57,8 @@ struct Events {
     /// Status jobs queued: (transaction id, job metadata).
     status_jobs: Vec<(String, Option<std::collections::HashMap<String, String>>)>,
     notifications: usize,
+    fail_health: bool,
+    last_health_hint: Option<String>,
     health: usize,
     error: Option<&'static str>,
     typed_error: Option<ProviderError>,
@@ -129,6 +131,7 @@ impl Harness {
         pause_sign: Option<(Arc<Notify>, Arc<Notify>)>,
     ) -> Self {
         let repo = Arc::new(InMemoryTransactionRepository::new());
+        let relayer_id = initial.relayer_id.clone();
         repo.create(initial).await.unwrap();
         let counter = Arc::new(InMemoryTransactionCounter::new());
         let events = Arc::new(Mutex::new(Events::default()));
@@ -140,6 +143,11 @@ impl Harness {
             .returning(move |id, version, update| {
                 let kind = if update.is_canceled == Some(true) {
                     "cancel"
+                } else if update.priced_at.is_some()
+                    && update.hashes.is_none()
+                    && update.network_data.is_some()
+                {
+                    "presign"
                 } else if update.hashes.is_some() {
                     "save"
                 } else if update.sent_at.is_some() {
@@ -161,6 +169,11 @@ impl Harness {
                     if lost_reply {
                         block_on(r.partial_update_if_version(id.clone(), version, update))?;
                     }
+                    if kind == "presign" {
+                        return Err(RepositoryError::ConnectionError(
+                            "presign interrupted".into(),
+                        ));
+                    }
                     return Err(RepositoryError::ConcurrentUpdateConflict(id));
                 }
                 block_on(r.partial_update_if_version(id, version, update))
@@ -181,6 +194,10 @@ impl Harness {
         mock_repo
             .expect_find_by_nonce()
             .returning(move |relayer, nonce| block_on(r.find_by_nonce(relayer, nonce)));
+        let r = repo.clone();
+        mock_repo
+            .expect_find_by_nonce_on_primary()
+            .returning(move |relayer, nonce| block_on(r.find_by_nonce_on_primary(relayer, nonce)));
         let mut provider = MockEvmProviderTrait::new();
         let e = events.clone();
         provider.expect_estimate_gas().returning(move |request| {
@@ -382,8 +399,20 @@ impl Harness {
             });
         let e = events.clone();
         jobs.expect_produce_relayer_health_check_job()
-            .returning(move |_, _| {
-                e.lock().unwrap().health += 1;
+            .returning(move |job, _| {
+                let mut events = e.lock().unwrap();
+                if events.fail_health {
+                    return Box::pin(async {
+                        Err(crate::jobs::JobProducerError::QueueError(
+                            "health unavailable".into(),
+                        ))
+                    });
+                }
+                events.health += 1;
+                events.last_health_hint = job.metadata.and_then(|meta| {
+                    meta.get(crate::constants::HEALTH_CHECK_NONCE_HINT_KEY)
+                        .cloned()
+                });
                 Box::pin(async { Ok(()) })
             });
         let e = events.clone();
@@ -453,7 +482,7 @@ impl Harness {
             .returning(|_, _| Box::pin(async { Ok(price()) }));
         let worker = Worker::new(
             RelayerRepoModel {
-                id: "relayer".into(),
+                id: relayer_id,
                 address: "0x0000000000000000000000000000000000000001".into(),
                 network: "mainnet".into(),
                 notification_id: Some("notification".into()),
@@ -2717,6 +2746,46 @@ async fn arbitrum_one_legacy_records_never_replay() {
 }
 
 #[tokio::test]
+async fn nonce_errors_do_not_grant_a_second_arbitrum_noop_refresh() {
+    for message in ["nonce too high", "nonce too low"] {
+        let h = Harness::new(arbitrum_one(TransactionStatus::Sent, true), true, None).await;
+        h.events.lock().unwrap().typed_error = Some(rpc_error(-32000, "intrinsic gas too low"));
+        h.run_job(TransactionCommand::Submit).await;
+        {
+            let mut events = h.events.lock().unwrap();
+            events.noop_estimate = Some(Ok(28_000));
+            events.error = Some("nonce too high");
+        }
+        h.run_job(TransactionCommand::Resubmit).await;
+        assert_eq!(
+            h.stored().await.status_reason.as_deref(),
+            Some(super::super::NOOP_REFRESHED)
+        );
+        h.events.lock().unwrap().error = Some(message);
+        h.run_job(TransactionCommand::Submit).await;
+        let stored = h.stored().await;
+        assert_eq!(
+            stored.status_reason.as_deref(),
+            Some(super::super::NOOP_REFRESHED)
+        );
+        assert_eq!(
+            stored.metadata.unwrap().nonce_too_high_retries,
+            if message == "nonce too high" { 2 } else { 1 }
+        );
+        h.events.lock().unwrap().typed_error = Some(rpc_error(-32000, "intrinsic gas too low"));
+        h.run_job(TransactionCommand::Submit).await;
+        assert_eq!(
+            h.stored().await.status_reason.as_deref(),
+            Some(super::super::INTRINSIC_GAS_HOLD)
+        );
+        h.run_job(TransactionCommand::Resubmit).await;
+        let events = h.events.lock().unwrap();
+        assert_eq!(events.signs.len(), 1);
+        assert_eq!(events.sent.len(), 4);
+    }
+}
+
+#[tokio::test]
 async fn arbitrum_one_refresh_is_bounded_across_jobs_and_tracks_old_hashes() {
     let h = Harness::new(arbitrum_one(TransactionStatus::Sent, true), true, None).await;
     h.events.lock().unwrap().typed_error =
@@ -2801,6 +2870,120 @@ async fn arbitrum_one_worker_only_sends_the_head_nonce() {
     }
 }
 
+fn unprepared_arbitrum_transfer() -> TransactionRepoModel {
+    let mut record = arbitrum_one(TransactionStatus::Pending, false);
+    let mut data = record.network_data.get_evm_transaction_data().unwrap();
+    data.nonce = None;
+    data.raw = None;
+    data.hash = None;
+    record.network_data = NetworkTransactionData::Evm(data);
+    record.hashes.clear();
+    record.priced_at = None;
+    record
+}
+
+#[tokio::test]
+async fn arbitrum_presign_store_error_requests_reconciliation_without_rewinding() {
+    use crate::repositories::TransactionCounterTrait;
+    for applied in [false, true] {
+        let h = Harness::new(unprepared_arbitrum_transfer(), true, None).await;
+        h.events.lock().unwrap().fault = Some(("presign", applied));
+        let error = h
+            .worker
+            .prepare_transaction(h.stored().await)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("presign interrupted"));
+        let saved = h
+            .stored()
+            .await
+            .network_data
+            .get_evm_transaction_data()
+            .unwrap();
+        assert_eq!(saved.nonce, applied.then_some(7));
+        assert_eq!(
+            h.counter
+                .get("relayer", &h.worker.relayer().address)
+                .await
+                .unwrap(),
+            Some(8)
+        );
+        let events = h.events.lock().unwrap();
+        assert_eq!(events.last_health_hint, None);
+        assert_eq!(events.health, 1);
+        assert!(events.signs.is_empty() && events.sent.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn blocked_head_retries_a_failed_health_enqueue_immediately() {
+    use crate::repositories::TransactionCounterTrait;
+    let mut request = unprepared_arbitrum_transfer();
+    request.relayer_id = "health-enqueue-outage".into();
+    let h = Harness::new(request, true, None).await;
+    let relayer = h.worker.relayer();
+    h.counter
+        .set(&relayer.id, &relayer.address, 8)
+        .await
+        .unwrap();
+    h.events.lock().unwrap().fail_health = true;
+    let err = h
+        .worker
+        .prepare_transaction(h.stored().await)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("health unavailable"));
+    h.events.lock().unwrap().fail_health = false;
+    h.worker
+        .prepare_transaction(h.stored().await)
+        .await
+        .unwrap();
+    let events = h.events.lock().unwrap();
+    assert_eq!(events.health, 1);
+    assert_eq!(events.last_health_hint, None);
+    assert!(events.signs.is_empty() && events.sent.is_empty());
+}
+
+#[tokio::test]
+async fn arbitrum_blocked_head_only_requests_recovery_without_a_live_owner() {
+    use crate::repositories::TransactionCounterTrait;
+    for owner in [
+        None,
+        Some(TransactionStatus::Submitted),
+        Some(TransactionStatus::Failed),
+    ] {
+        let mut request = unprepared_arbitrum_transfer();
+        // Isolate the per-relayer health debounce across cases.
+        request.relayer_id = format!("blocked-head-{owner:?}");
+        let h = Harness::new(request, true, None).await;
+        let relayer = h.worker.relayer();
+        h.counter
+            .set(&relayer.id, &relayer.address, 8)
+            .await
+            .unwrap();
+        if let Some(status) = owner.clone() {
+            let mut other = arbitrum_one(status, false);
+            other.relayer_id = relayer.id.clone();
+            other.id = "owner".into();
+            h.repo.create(other).await.unwrap();
+        }
+        for _ in 0..2 {
+            let pending = h
+                .worker
+                .prepare_transaction(h.stored().await)
+                .await
+                .unwrap();
+            assert_eq!(pending.status, TransactionStatus::Pending);
+        }
+        let events = h.events.lock().unwrap();
+        assert_eq!(
+            events.health,
+            usize::from(owner != Some(TransactionStatus::Submitted))
+        );
+        assert!(events.signs.is_empty() && events.sent.is_empty());
+    }
+}
+
 #[tokio::test]
 async fn arbitrum_one_check_fee_and_backlog_before_allocating() {
     use crate::repositories::TransactionCounterTrait;
@@ -2808,13 +2991,7 @@ async fn arbitrum_one_check_fee_and_backlog_before_allocating() {
         (40_000_000_000, 7, TransactionStatus::Failed),
         (1, 8, TransactionStatus::Pending),
     ] {
-        let mut record = arbitrum_one(TransactionStatus::Pending, false);
-        if let NetworkTransactionData::Evm(ref mut data) = record.network_data {
-            data.nonce = None;
-            data.raw = None;
-            data.hash = None;
-        }
-        let h = Harness::new(record, true, None).await;
+        let h = Harness::new(unprepared_arbitrum_transfer(), true, None).await;
         let address = &h.worker.relayer().address;
         h.counter.set("relayer", address, next).await.unwrap();
         h.events.lock().unwrap().base_fee = Some(base_fee);

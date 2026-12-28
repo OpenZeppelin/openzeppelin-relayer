@@ -606,8 +606,6 @@ where
         tx_data: &EvmTransactionData,
         mut price_params: PriceParams,
     ) -> Result<PriceParams, TransactionError> {
-        let is_eip1559 = tx_data.is_eip1559();
-
         // Apply price params handler if available
         if let Some(handler) = &self.price_params_handler {
             price_params = handler.handle_price_params(tx_data, price_params).await?;
@@ -617,8 +615,10 @@ where
         }
 
         if price_params.total_cost == U256::ZERO {
+            // Speed-based requests have no fee fields. Price the final quote
+            // after any network-specific adjustments and caps.
             price_params.total_cost = price_params.calculate_total_cost(
-                is_eip1559,
+                price_params.max_fee_per_gas.is_some(),
                 tx_data.gas_limit.unwrap_or(DEFAULT_GAS_LIMIT),
                 U256::from(tx_data.value),
             );
@@ -2060,6 +2060,49 @@ mod tests {
         // The key difference is that no-mempool networks should set is_min_bumped to true
         // Regular networks may or may not set is_min_bumped depending on the actual implementation
         assert_eq!(result_no_mempool.is_min_bumped, Some(true));
+    }
+
+    #[tokio::test]
+    async fn arbitrum_noop_cost_uses_the_fresh_quote_for_both_fee_modes() {
+        let mut service = MockEvmGasPriceServiceTrait::new();
+        service
+            .expect_network()
+            .return_const(create_mock_no_mempool_network("arbitrum"));
+        service
+            .expect_get_prices_from_json_rpc()
+            .returning(|| async { Ok(GasPrices::default()) }.boxed());
+        service
+            .expect_get_legacy_prices_from_json_rpc()
+            .times(1)
+            .returning(|| async { Ok(SpeedPrices::default()) }.boxed());
+        let calculator = PriceCalculator::new(service, None);
+        let mut relayer = create_mock_relayer();
+        let tx = EvmTransactionData {
+            chain_id: 42161,
+            speed: Some(Speed::Fast),
+            gas_limit: Some(35_000),
+            gas_price: None,
+            to: Some(relayer.address.clone()),
+            value: U256::ZERO,
+            ..Default::default()
+        };
+        for eip1559 in [true, false] {
+            relayer.policies = RelayerNetworkPolicy::Evm(RelayerEvmPolicy {
+                eip1559_pricing: Some(eip1559),
+                ..Default::default()
+            });
+            let quote = calculator
+                .calculate_bumped_gas_price(&tx, &relayer, false)
+                .await
+                .unwrap();
+            let fee = if eip1559 {
+                quote.max_fee_per_gas.unwrap()
+            } else {
+                quote.gas_price.unwrap()
+            };
+            assert!(fee > 0);
+            assert_eq!(quote.total_cost, U256::from(fee) * U256::from(35_000));
+        }
     }
 
     #[tokio::test]

@@ -54,6 +54,16 @@ use crate::{
 
 use super::{status::truncate_revert_hex, PriceParams};
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct GasEstimationError(String);
+
+/// A nonce error does not grant a new gas refresh. Preserve the marker
+/// until this candidate is reconciled, even across restarts.
+fn nonce_error_reason(tx: &TransactionRepoModel, message: String) -> Option<String> {
+    (tx.status_reason.as_deref() != Some(super::NOOP_REFRESHED)).then_some(message)
+}
+
 /// Upper bound (in characters) on the provider error text kept from a failed gas
 /// estimate. The text is controlled by the RPC and ends up in `status_reason`.
 const MAX_ESTIMATION_ERROR_LEN: usize = 1024;
@@ -311,7 +321,7 @@ where
                         // Persist status_reason so the error is visible
                         let reason = format!("Nonce error during submission: {error_kind:?}");
                         let update = TransactionUpdateRequest {
-                            status_reason: Some(reason),
+                            status_reason: nonce_error_reason(&tx, reason),
                             ..Default::default()
                         };
                         match self.cas_update(&tx, update).await {
@@ -652,7 +662,7 @@ where
                 nonce_too_high_retries: new_count,
                 ..tx.metadata.clone().unwrap_or_default()
             }),
-            status_reason: Some(format!("Nonce too high (attempt {new_count})")),
+            status_reason: nonce_error_reason(tx, format!("Nonce too high (attempt {new_count})")),
             ..Default::default()
         };
         match self.cas_update(tx, update).await {
@@ -1210,13 +1220,15 @@ where
         &self,
         evm_data: &EvmTransactionData,
         relayer_policy: &RelayerEvmPolicy,
-    ) -> Result<u64, String> {
+    ) -> Result<u64, GasEstimationError> {
         if !relayer_policy
             .gas_limit_estimation
             .unwrap_or(DEFAULT_EVM_GAS_LIMIT_ESTIMATION)
         {
             warn!("gas limit estimation is disabled for relayer");
-            return Err("Gas limit estimation is disabled".to_string());
+            return Err(GasEstimationError(
+                "Gas limit estimation is disabled".to_string(),
+            ));
         }
 
         let estimated_gas = self.provider.estimate_gas(evm_data).await.map_err(|e| {
@@ -1224,7 +1236,7 @@ where
             let include_revert_data = relayer_policy
                 .include_revert_data
                 .unwrap_or(DEFAULT_EVM_INCLUDE_REVERT_DATA);
-            describe_estimation_error(&e, include_revert_data)
+            GasEstimationError(describe_estimation_error(&e, include_revert_data))
         })?;
 
         Ok(estimated_gas * GAS_LIMIT_BUFFER_MULTIPLIER / 100)
@@ -1331,7 +1343,9 @@ where
                         error = ?estimation_error,
                         "failed to estimate gas limit, will retry"
                     );
-                    return Err(TransactionError::UnexpectedError(estimation_error));
+                    return Err(TransactionError::UnexpectedError(
+                        estimation_error.to_string(),
+                    ));
                 }
             }
         } else {
@@ -1496,7 +1510,8 @@ where
             tx
         } else {
             // Balance validation passed, proceed to increment nonce
-            let new_nonce = if evm_data.chain_id == ARBITRUM_ONE_CHAIN_ID {
+            let arbitrum_one = evm_data.chain_id == ARBITRUM_ONE_CHAIN_ID;
+            let new_nonce = if arbitrum_one {
                 let head = self
                     .provider
                     .get_transaction_count(&relayer.address)
@@ -1506,6 +1521,16 @@ where
                     .try_reserve_head(&relayer.id, &relayer.address, head)
                     .await?
                 {
+                    // A worker can stop between reservation and the presign write.
+                    // Check the primary before requesting a scan. An existing
+                    // owner must retain its slot, including receipt-only holds.
+                    let owner = self
+                        .transaction_repository()
+                        .find_by_nonce_on_primary(&tx.relayer_id, head)
+                        .await?;
+                    if owner.as_ref().is_none_or(holds_unused_nonce) {
+                        self.schedule_debounced_nonce_health(&tx).await?;
+                    }
                     return Ok(tx);
                 }
                 head
@@ -1531,19 +1556,16 @@ where
             };
 
             match self.cas_update(&tx, presign_update).await {
-                Err(e) if e.is_concurrent_update_conflict() => {
-                    crate::metrics::NONCE_PRESIGN_CONFLICTS
-                        .with_label_values(&[tx.relayer_id.as_str(), "evm"])
-                        .inc();
-                    // No hint: no record holds the leaked nonce, and a hint
-                    // raises the counter to hint + 1 over an earlier rewind.
-                    let job = RelayerHealthCheck::nonce_health(tx.relayer_id.clone());
-                    // Best effort: the caller must still see the conflict.
-                    if let Err(enqueue_err) = self
-                        .job_producer
-                        .produce_relayer_health_check_job(job, None)
-                        .await
-                    {
+                Err(e) if e.is_concurrent_update_conflict() || arbitrum_one => {
+                    if e.is_concurrent_update_conflict() {
+                        crate::metrics::NONCE_PRESIGN_CONFLICTS
+                            .with_label_values(&[tx.relayer_id.as_str(), "evm"])
+                            .inc();
+                    }
+                    // The write may have committed before its reply was lost.
+                    // Use the pre-write record (no nonce hint) and let health
+                    // verify occupancy before any counter change.
+                    if let Err(enqueue_err) = self.schedule_relayer_nonce_health_job(&tx).await {
                         error!(
                             tx_id = %tx.id,
                             relayer_id = %tx.relayer_id,
@@ -3865,7 +3887,10 @@ mod tests {
             .estimate_tx_gas_limit(&evm_data, &relayer.policies.get_evm_policy())
             .await;
 
-        assert_eq!(result.unwrap_err(), "Gas limit estimation is disabled");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Gas limit estimation is disabled"
+        );
     }
 
     #[tokio::test]
@@ -3988,7 +4013,7 @@ mod tests {
             .estimate_tx_gas_limit(&evm_data, &relayer.policies.get_evm_policy())
             .await;
 
-        assert!(result.unwrap_err().contains("RPC error"));
+        assert!(result.unwrap_err().to_string().contains("RPC error"));
     }
 
     #[tokio::test]

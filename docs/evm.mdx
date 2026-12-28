@@ -151,6 +151,10 @@ A definite `intrinsic gas too low` response to stored NOOP bytes permits one hig
 
 The relayer continues checking current and historical receipts while a transaction is held. This also applies to legacy unversioned submitted records without a send time and legacy or relayer-created Arbitrum One NOOPs at or below 21,000 gas. Reconcile the signed hashes and account nonce before any manual recovery. A hold can block later nonces.
 
+When a reservation has no owner on the primary store, blocked requests schedule nonce reconciliation. The health worker verifies the nonce and stored transactions before changing the counter. If a gap filler cannot be estimated, the worker continues scanning and returns an error so the health queue can retry. Check failed health jobs if retries run out.
+
+**Rollout and rollback.** Drain workers that do not recognize the Arbitrum One hold before enabling this version. Keep older workers off the same queues and transaction store while any held records exist. Before rolling back, stop delivery and reconcile held hashes and account nonces. Older workers can resend stored bytes even when the new worker has stopped delivery.
+
 #### Whitelist Receivers
 
 Restrict transactions to specific contract addresses:
