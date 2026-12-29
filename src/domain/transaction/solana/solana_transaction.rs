@@ -17,7 +17,7 @@ use crate::{
         solana::{
             utils::{
                 build_transaction_from_instructions, decode_solana_transaction,
-                decode_solana_transaction_from_string, is_resubmitable,
+                decode_solana_transaction_from_string, is_resubmitable, too_many_solana_attempts,
             },
             validation::SolanaTransactionValidator,
         },
@@ -462,8 +462,18 @@ where
         // Update transaction signature
         transaction.signatures[0] = signature;
 
-        // Append new signature to hashes array to track resubmission attempts
+        // Append new signature to hashes array to track resubmission attempts.
+        // Keep the previous signature first: after a lost first reply it may not be in
+        // `hashes` yet, and without it the first send could land unseen on a later check
+        // and the attempt count would be one too low.
         let mut updated_hashes = tx.hashes.clone();
+        if let Ok(solana_data) = tx.network_data.get_solana_transaction_data() {
+            if let Some(previous_signature) = solana_data.signature {
+                if !updated_hashes.contains(&previous_signature) {
+                    updated_hashes.push(previous_signature);
+                }
+            }
+        }
         updated_hashes.push(signature.to_string());
 
         // Save the new signature before the node can see it. The new blockhash makes this a
@@ -553,20 +563,58 @@ where
         tx: &TransactionRepoModel,
         transaction: &SolanaTransaction,
     ) -> Result<bool, TransactionError> {
+        // A resubmit job can sit in the queue past the transaction's deadline or its attempt
+        // limit. Re-check both here so a queued job never sends after valid_until, nor makes an
+        // attempt beyond the maximum. The status check then moves the record to its final state.
+        if self.is_valid_until_expired(tx) {
+            info!(tx_id = %tx.id, "valid_until has expired, skipping resubmission");
+            return Ok(false);
+        }
+        if too_many_solana_attempts(tx) {
+            info!(
+                tx_id = %tx.id,
+                attempts = tx.hashes.len(),
+                "maximum resubmission attempts reached, skipping resubmission"
+            );
+            return Ok(false);
+        }
+
         let recently_sent = self
             .get_time_since_sent_or_created_at(tx)
             .is_some_and(|age| age.num_seconds() < SOLANA_MIN_AGE_FOR_RESUBMIT_CHECK_SECONDS);
 
-        if recently_sent || self.is_blockhash_valid(transaction, &tx.id).await? {
+        if recently_sent {
             info!(tx_id = %tx.id, "transaction can still land, skipping resubmission");
             return Ok(false);
         }
 
-        // Look up the signatures after the blockhash check, so that none can land in between
-        if self.check_any_signature_on_chain(tx).await?.is_some() {
+        // Check the blockhash first, keeping the slot it was evaluated at.
+        let (blockhash_valid, blockhash_check_slot) =
+            self.is_blockhash_valid(transaction, &tx.id).await?;
+        if blockhash_valid {
+            info!(tx_id = %tx.id, "transaction can still land, skipping resubmission");
+            return Ok(false);
+        }
+
+        // Look up the signatures after the blockhash check, so that none can land in between.
+        let (found_signature, signature_lookup_slot) = self.check_any_signature_on_chain(tx).await?;
+        if found_signature.is_some() {
             info!(
                 tx_id = %tx.id,
                 "transaction already on-chain, skipping resubmission - status check will handle confirmation"
+            );
+            return Ok(false);
+        }
+
+        // A lagging RPC node can report a landed transaction as not found. If the signature lookup
+        // was answered from a slot behind the blockhash check, the "not found" is inconclusive;
+        // skip this resubmission and let a later check decide.
+        if signature_lookup_slot < blockhash_check_slot {
+            info!(
+                tx_id = %tx.id,
+                signature_lookup_slot,
+                blockhash_check_slot,
+                "signature lookup node is behind the blockhash check, skipping resubmission"
             );
             return Ok(false);
         }
@@ -619,6 +667,43 @@ where
         Ok(updated_tx)
     }
 
+    /// Writes a final-state update (Failed/Expired) guarded by the record version.
+    ///
+    /// Final states stop the relayer from checking the transaction again, so a stale job that
+    /// overwrites a landed transaction with Failed or Expired makes a paying client retry. The
+    /// version check turns that race into a `ConcurrentUpdateConflict`: when another writer won,
+    /// the final state is not forced and the current record is returned unchanged instead.
+    pub(super) async fn write_final_state_if_version(
+        &self,
+        tx: &TransactionRepoModel,
+        update: TransactionUpdateRequest,
+        skip_reason: &str,
+    ) -> Result<TransactionRepoModel, TransactionError> {
+        match self
+            .transaction_repository
+            .partial_update_if_version(tx.id.clone(), tx.version, update)
+            .await
+        {
+            Ok(updated_tx) => Ok(updated_tx),
+            Err(e) => {
+                let err = TransactionError::from(e);
+                if matches!(err, TransactionError::ConcurrentUpdateConflict(_)) {
+                    warn!(
+                        tx_id = %tx.id,
+                        reason = %skip_reason,
+                        "another writer updated the transaction first, keeping its state"
+                    );
+                    self.transaction_repository
+                        .get_by_id(tx.id.clone())
+                        .await
+                        .map_err(TransactionError::from)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
     /// Marks a transaction as failed and updates the database.
     pub(super) async fn mark_transaction_as_failed(
         &self,
@@ -637,12 +722,8 @@ where
             ..Default::default()
         };
 
-        let updated_tx = self
-            .transaction_repository
-            .partial_update(tx.id.clone(), update)
-            .await?;
-
-        Ok(updated_tx)
+        self.write_final_state_if_version(tx, update, "mark Failed")
+            .await
     }
 
     async fn validate_transaction_impl(
@@ -1077,12 +1158,12 @@ mod tests {
         // Mock repository update
         let tx_for_closure = tx.clone();
         tx_repo
-            .expect_partial_update()
-            .withf(move |id, update| {
+            .expect_partial_update_if_version()
+            .withf(move |id, _version, update| {
                 id == &tx_id && matches!(update.status, Some(TransactionStatus::Failed))
             })
             .times(1)
-            .returning(move |_, _| {
+            .returning(move |_, _, _| {
                 let mut updated_tx = tx_for_closure.clone();
                 updated_tx.status = TransactionStatus::Failed;
                 Ok(updated_tx)
@@ -1435,12 +1516,12 @@ mod tests {
 
         // Mock repository update to failed
         tx_repo
-            .expect_partial_update()
-            .withf(move |id, update| {
+            .expect_partial_update_if_version()
+            .withf(move |id, _version, update| {
                 id == &tx_id && matches!(update.status, Some(TransactionStatus::Failed))
             })
             .times(1)
-            .returning(move |_, _| {
+            .returning(move |_, _, _| {
                 let mut updated_tx = tx_clone.clone();
                 updated_tx.status = TransactionStatus::Failed;
                 Ok(updated_tx)
@@ -1505,13 +1586,15 @@ mod tests {
 
         // The previous transaction expired without landing
         provider
-            .expect_is_blockhash_valid()
-            .returning(|_, _| Box::pin(async { Ok(false) }));
+            .expect_is_blockhash_valid_with_slot()
+            .returning(|_, _| Box::pin(async { Ok((false, 100)) }));
         provider
-            .expect_get_transaction_status()
-            .returning(|signature| {
-                let signature = signature.to_string();
-                Box::pin(async { Err(SolanaProviderError::SignatureNotFound(signature)) })
+            .expect_get_signature_statuses_with_slot()
+            .returning(|signatures| {
+                let count = signatures.len();
+                Box::pin(async move {
+                    Ok((vec![None::<crate::models::SolanaTransactionStatus>; count], 100))
+                })
             });
 
         // Mock fresh blockhash
@@ -1560,6 +1643,158 @@ mod tests {
         assert!(result.is_ok());
         let updated_tx = result.unwrap();
         assert_eq!(updated_tx.status, TransactionStatus::Submitted);
+    }
+
+    // Fix: a resubmit job that waited in the queue past the transaction's deadline must not send
+    // a new attempt. needs_new_blockhash returns false on an expired valid_until, so the resubmit
+    // is a no-op and no signing, sending or repository write happens.
+    #[tokio::test]
+    async fn test_resubmit_skips_when_valid_until_expired() {
+        // Empty mocks: no provider, signer or repository call must happen.
+        let provider = MockSolanaProviderTrait::new();
+        let relayer_repo = Arc::new(MockRelayerRepository::new());
+        let tx_repo = MockTransactionRepository::new();
+        let job_producer = Arc::new(MockJobProducerTrait::new());
+        let signer = MockSolanaSignTrait::new();
+
+        let relayer = create_mock_solana_relayer("test-relayer".to_string(), false);
+        let mut tx = create_mock_solana_transaction();
+        tx.status = TransactionStatus::Submitted;
+        tx.sent_at = Some((Utc::now() - chrono::Duration::minutes(2)).to_rfc3339());
+        // Deadline already passed.
+        tx.valid_until = Some((Utc::now() - chrono::Duration::minutes(5)).to_rfc3339());
+
+        // Needs a decodable transaction so needs_new_blockhash can be reached.
+        let signer_pubkey = Pubkey::from_str("11111111111111111111111111111112").unwrap();
+        let recipient = Pubkey::new_unique();
+        let message = Message::new(
+            &[solana_system_interface::instruction::transfer(
+                &signer_pubkey,
+                &recipient,
+                1000,
+            )],
+            Some(&signer_pubkey),
+        );
+        let mut transaction = solana_sdk::transaction::Transaction::new_unsigned(message);
+        transaction.signatures = vec![Signature::new_unique()];
+        let encoded_tx = EncodedSerializedTransaction::try_from(&transaction).unwrap();
+        tx.network_data = NetworkTransactionData::Solana(SolanaTransactionData {
+            transaction: Some(encoded_tx.into_inner()),
+            signature: Some(Signature::new_unique().to_string()),
+            ..Default::default()
+        });
+
+        let handler = SolanaRelayerTransaction {
+            relayer,
+            relayer_repository: relayer_repo,
+            provider: Arc::new(provider),
+            transaction_repository: Arc::new(tx_repo),
+            job_producer,
+            signer: Arc::new(signer),
+        };
+
+        let result = handler.resubmit_transaction_impl(tx.clone()).await;
+        assert!(result.is_ok());
+        // Unchanged: nothing was resent.
+        assert_eq!(result.unwrap().status, TransactionStatus::Submitted);
+    }
+
+    // Fix: on resubmission the previous signature must be kept in `hashes`, so that if the first
+    // attempt lands after the reply was lost it is still detected on a later signature lookup.
+    #[tokio::test]
+    async fn test_resubmit_preserves_previous_signature_in_hashes() {
+        let mut provider = MockSolanaProviderTrait::new();
+        let relayer_repo = Arc::new(MockRelayerRepository::new());
+        let mut tx_repo = MockTransactionRepository::new();
+        let job_producer = Arc::new(MockJobProducerTrait::new());
+        let mut signer = MockSolanaSignTrait::new();
+
+        let relayer = create_mock_solana_relayer("test-relayer".to_string(), false);
+        let mut tx = create_mock_solana_transaction();
+        tx.status = TransactionStatus::Submitted;
+        tx.sent_at = Some((Utc::now() - chrono::Duration::minutes(2)).to_rfc3339());
+
+        let signer_pubkey = Pubkey::from_str("11111111111111111111111111111112").unwrap();
+        let recipient = Pubkey::new_unique();
+        let message = Message::new(
+            &[solana_system_interface::instruction::transfer(
+                &signer_pubkey,
+                &recipient,
+                1000,
+            )],
+            Some(&signer_pubkey),
+        );
+        let mut transaction = solana_sdk::transaction::Transaction::new_unsigned(message);
+        let previous_signature = Signature::new_unique();
+        transaction.signatures = vec![previous_signature];
+        let encoded_tx = EncodedSerializedTransaction::try_from(&transaction).unwrap();
+
+        // Previous signature set, but hashes is still empty (reply was lost before it was recorded).
+        tx.network_data = NetworkTransactionData::Solana(SolanaTransactionData {
+            transaction: Some(encoded_tx.into_inner()),
+            signature: Some(previous_signature.to_string()),
+            ..Default::default()
+        });
+        tx.hashes = vec![];
+        let tx_clone = tx.clone();
+        let tx_for_test = tx.clone();
+        let previous_signature_str = previous_signature.to_string();
+
+        // Previous attempt expired without landing.
+        provider
+            .expect_is_blockhash_valid_with_slot()
+            .returning(|_, _| Box::pin(async { Ok((false, 100)) }));
+        provider
+            .expect_get_signature_statuses_with_slot()
+            .returning(|signatures| {
+                let count = signatures.len();
+                Box::pin(async move {
+                    Ok((vec![None::<crate::models::SolanaTransactionStatus>; count], 100))
+                })
+            });
+        provider
+            .expect_get_latest_blockhash()
+            .returning(|| Box::pin(async { Ok(Hash::new_unique()) }));
+
+        let signer_pubkey_str = signer_pubkey.to_string();
+        signer.expect_pubkey().returning(move || {
+            let value = signer_pubkey_str.clone();
+            Box::pin(async move { Ok(Address::Solana(value)) })
+        });
+        signer
+            .expect_sign()
+            .returning(|_| Box::pin(async { Ok(Signature::new_unique()) }));
+        provider
+            .expect_send_transaction()
+            .returning(|_| Box::pin(async { Ok(Signature::new_unique()) }));
+
+        // The saved hashes must include the previous signature.
+        tx_repo
+            .expect_partial_update_if_version()
+            .withf(move |_, _, update| {
+                update
+                    .hashes
+                    .as_ref()
+                    .is_some_and(|hashes| hashes.contains(&previous_signature_str))
+            })
+            .times(1)
+            .returning(move |_, _, _| {
+                let mut updated_tx = tx_clone.clone();
+                updated_tx.status = TransactionStatus::Submitted;
+                Ok(updated_tx)
+            });
+
+        let handler = SolanaRelayerTransaction {
+            relayer,
+            relayer_repository: relayer_repo,
+            provider: Arc::new(provider),
+            transaction_repository: Arc::new(tx_repo),
+            job_producer,
+            signer: Arc::new(signer),
+        };
+
+        let result = handler.resubmit_transaction_impl(tx_for_test).await;
+        assert!(result.is_ok());
     }
 
     #[tokio::test]

@@ -224,6 +224,42 @@ fn provider(chain: &Arc<Mutex<Chain>>) -> MockSolanaProviderTrait {
             Box::pin(async move { Ok(valid) })
         });
 
+    // Resubmit/status helpers use the slot-aware variants. The fake node always answers from the
+    // same slot, so the lagging-node guard never trips in these scenarios.
+    let state = chain.clone();
+    provider
+        .expect_is_blockhash_valid_with_slot()
+        .returning(move |blockhash, _| {
+            let mut chain = state.lock().unwrap();
+            let valid = chain.valid_blockhashes.contains(blockhash);
+            chain.finish_query();
+            Box::pin(async move { Ok((valid, 1u64)) })
+        });
+
+    let state = chain.clone();
+    provider
+        .expect_get_signature_statuses_with_slot()
+        .returning(move |signatures| {
+            let mut chain = state.lock().unwrap();
+            let result = if chain.lookups_fail {
+                Err(SolanaProviderError::RpcError("rate limited".into()))
+            } else {
+                let statuses = signatures
+                    .iter()
+                    .map(|signature| {
+                        if chain.landed.contains(signature) {
+                            Some(SolanaTransactionStatus::Finalized)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                Ok((statuses, 1u64))
+            };
+            chain.finish_query();
+            Box::pin(async move { result })
+        });
+
     let state = chain.clone();
     provider.expect_get_latest_blockhash().returning(move || {
         let blockhash = Hash::new_unique();
