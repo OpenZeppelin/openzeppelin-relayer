@@ -50,6 +50,12 @@ pub const SOLANA_SENT_TIMEOUT_MINUTES: i64 = 3;
 /// Similar to EVM's MAXIMUM_TX_ATTEMPTS but tailored for Solana's resubmission behavior
 pub const MAXIMUM_SOLANA_TX_ATTEMPTS: usize = 20;
 
+/// How many times to resend the SAME signed transaction after a transient send error during
+/// resubmission, before giving up and letting the status check retry. Re-sending an identical
+/// transaction (same blockhash, same signature) cannot double-execute, so this only speeds
+/// recovery, for example when the first send landed but its reply was lost.
+pub const SOLANA_RESUBMIT_RESEND_ATTEMPTS: usize = 3;
+
 /// Get status check initial delay duration
 pub fn get_solana_status_check_initial_delay() -> Duration {
     Duration::seconds(SOLANA_STATUS_CHECK_INITIAL_DELAY_SECONDS)

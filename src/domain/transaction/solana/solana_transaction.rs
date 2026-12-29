@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    constants::SOLANA_MIN_AGE_FOR_RESUBMIT_CHECK_SECONDS,
+    constants::{SOLANA_MIN_AGE_FOR_RESUBMIT_CHECK_SECONDS, SOLANA_RESUBMIT_RESEND_ATTEMPTS},
     domain::transaction::{
         solana::{
             utils::{
@@ -529,14 +529,48 @@ where
                 Ok(tx)
             }
             Err(e) if e.is_transient() => {
-                // The node may have forwarded the transaction. The status check looks for the
-                // saved signature before it schedules another resubmission.
+                // The signed transaction is already saved with a fresh blockhash. Rather than
+                // return and wait ~90s for the blockhash to expire and sign a new copy, resend the
+                // SAME signed transaction a few times. An identical transaction (same blockhash,
+                // same signature) cannot double-execute, so this only speeds recovery, for example
+                // when the first send actually landed but its reply was lost (the resend then
+                // returns AlreadyProcessed).
                 warn!(
                     tx_id = %tx.id,
                     error = %e,
-                    "transient error during resubmission, status check will retry"
+                    "transient error during resubmission, resending the same signed transaction"
                 );
-                Err(TransactionError::UnderlyingSolanaProvider(e))
+                let mut last_error = e;
+                for resend in 1..=SOLANA_RESUBMIT_RESEND_ATTEMPTS {
+                    match self.provider.send_transaction(&transaction).await {
+                        Ok(sig) => {
+                            info!(
+                                tx_id = %tx.id,
+                                signature = %sig,
+                                resend,
+                                "resent the same transaction successfully"
+                            );
+                            return Ok(tx);
+                        }
+                        // The saved signature is already on-chain; the status check confirms it.
+                        Err(SolanaProviderError::AlreadyProcessed(_)) => return Ok(tx),
+                        Err(e) if e.is_transient() => {
+                            last_error = e;
+                            continue;
+                        }
+                        Err(e) => {
+                            // Permanent error (invalid tx, insufficient funds) - mark as failed
+                            return self
+                                .fail_transaction_with_notification(
+                                    &tx,
+                                    &TransactionError::UnderlyingSolanaProvider(e),
+                                )
+                                .await;
+                        }
+                    }
+                }
+                // Still failing after the quick resends; the status check retries later.
+                Err(TransactionError::UnderlyingSolanaProvider(last_error))
             }
             Err(e) => {
                 // Permanent error (invalid tx, insufficient funds) - mark as failed
@@ -1777,6 +1811,103 @@ mod tests {
                     .as_ref()
                     .is_some_and(|hashes| hashes.contains(&previous_signature_str))
             })
+            .times(1)
+            .returning(move |_, _, _| {
+                let mut updated_tx = tx_clone.clone();
+                updated_tx.status = TransactionStatus::Submitted;
+                Ok(updated_tx)
+            });
+
+        let handler = SolanaRelayerTransaction {
+            relayer,
+            relayer_repository: relayer_repo,
+            provider: Arc::new(provider),
+            transaction_repository: Arc::new(tx_repo),
+            job_producer,
+            signer: Arc::new(signer),
+        };
+
+        let result = handler.resubmit_transaction_impl(tx_for_test).await;
+        assert!(result.is_ok());
+    }
+
+    // Fix: on a transient send error the same signed transaction is resent immediately rather than
+    // waiting ~90s for the blockhash to expire. Here the first send loses its reply but the
+    // transaction landed, so the resend returns AlreadyProcessed and the resubmit succeeds.
+    #[tokio::test]
+    async fn test_resubmit_resends_same_transaction_on_transient_error() {
+        let mut provider = MockSolanaProviderTrait::new();
+        let relayer_repo = Arc::new(MockRelayerRepository::new());
+        let mut tx_repo = MockTransactionRepository::new();
+        let job_producer = Arc::new(MockJobProducerTrait::new());
+        let mut signer = MockSolanaSignTrait::new();
+
+        let relayer = create_mock_solana_relayer("test-relayer".to_string(), false);
+        let mut tx = create_mock_solana_transaction();
+        tx.status = TransactionStatus::Submitted;
+        tx.sent_at = Some((Utc::now() - chrono::Duration::minutes(2)).to_rfc3339());
+
+        let signer_pubkey = Pubkey::from_str("11111111111111111111111111111112").unwrap();
+        let recipient = Pubkey::new_unique();
+        let message = Message::new(
+            &[solana_system_interface::instruction::transfer(
+                &signer_pubkey,
+                &recipient,
+                1000,
+            )],
+            Some(&signer_pubkey),
+        );
+        let mut transaction = solana_sdk::transaction::Transaction::new_unsigned(message);
+        transaction.signatures = vec![Signature::new_unique()];
+        let encoded_tx = EncodedSerializedTransaction::try_from(&transaction).unwrap();
+        tx.network_data = NetworkTransactionData::Solana(SolanaTransactionData {
+            transaction: Some(encoded_tx.into_inner()),
+            signature: Some(Signature::new_unique().to_string()),
+            ..Default::default()
+        });
+        let tx_clone = tx.clone();
+        let tx_for_test = tx.clone();
+
+        // The previous attempt expired without landing, so a resubmission is needed.
+        provider
+            .expect_is_blockhash_valid_with_slot()
+            .returning(|_, _| Box::pin(async { Ok((false, 100)) }));
+        provider
+            .expect_get_signature_statuses_with_slot()
+            .returning(|signatures| {
+                let count = signatures.len();
+                Box::pin(async move {
+                    Ok((vec![None::<crate::models::SolanaTransactionStatus>; count], 100))
+                })
+            });
+        provider
+            .expect_get_latest_blockhash()
+            .returning(|| Box::pin(async { Ok(Hash::new_unique()) }));
+
+        let signer_pubkey_str = signer_pubkey.to_string();
+        signer.expect_pubkey().returning(move || {
+            let value = signer_pubkey_str.clone();
+            Box::pin(async move { Ok(Address::Solana(value)) })
+        });
+        signer
+            .expect_sign()
+            .returning(|_| Box::pin(async { Ok(Signature::new_unique()) }));
+
+        // First send loses its reply (transient); the resend finds it already on-chain.
+        let send_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        provider.expect_send_transaction().returning(move |_| {
+            let nth = send_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                if nth == 0 {
+                    Err(SolanaProviderError::NetworkError("timed out".to_string()))
+                } else {
+                    Err(SolanaProviderError::AlreadyProcessed("already".to_string()))
+                }
+            })
+        });
+
+        tx_repo
+            .expect_partial_update_if_version()
             .times(1)
             .returning(move |_, _, _| {
                 let mut updated_tx = tx_clone.clone();
