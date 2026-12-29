@@ -17,8 +17,9 @@ use crate::{
     jobs::{MockJobProducerTrait, StatusCheckContext, TransactionCommand},
     models::{
         evm::Speed, EvmTransactionData, EvmTransactionDataSignature, EvmTransactionRequest,
-        NetworkTransactionData, NetworkTransactionRequest, NetworkType, RelayerRepoModel,
-        RepositoryError, TransactionRepoModel, TransactionStatus, TransactionUpdateRequest, U256,
+        NetworkTransactionData, NetworkTransactionRequest, NetworkType, RelayerEvmPolicy,
+        RelayerNetworkPolicy, RelayerRepoModel, RepositoryError, TransactionRepoModel,
+        TransactionStatus, TransactionUpdateRequest, U256,
     },
     repositories::{
         InMemoryTransactionCounter, InMemoryTransactionRepository, MockNetworkRepository,
@@ -69,6 +70,8 @@ struct Events {
     chain_nonce: Option<u64>,
     /// When set, only this hash has a receipt.
     receipt_for: Option<&'static str>,
+    /// The market price; `price()` when unset.
+    market: Option<PriceParams>,
 }
 
 struct Harness {
@@ -121,6 +124,14 @@ impl Harness {
         initial: TransactionRepoModel,
         rollup: bool,
         pause_sign: Option<(Arc<Notify>, Arc<Notify>)>,
+    ) -> Self {
+        Self::with_policy(initial, rollup, pause_sign, RelayerEvmPolicy::default()).await
+    }
+    async fn with_policy(
+        initial: TransactionRepoModel,
+        rollup: bool,
+        pause_sign: Option<(Arc<Notify>, Arc<Notify>)>,
+        policy: RelayerEvmPolicy,
     ) -> Self {
         let repo = Arc::new(InMemoryTransactionRepository::new());
         repo.create(initial).await.unwrap();
@@ -404,14 +415,19 @@ impl Harness {
                     })
                 })
             });
+        let e = events.clone();
         calc.expect_get_transaction_price_params()
-            .returning(|_, _| Box::pin(async { Ok(price()) }));
+            .returning(move |_, _| {
+                let market = e.lock().unwrap().market.clone().unwrap_or_else(price);
+                Box::pin(async move { Ok(market) })
+            });
         let worker = Worker::new(
             RelayerRepoModel {
                 id: "relayer".into(),
                 address: "0x0000000000000000000000000000000000000001".into(),
                 network: "mainnet".into(),
                 notification_id: Some("notification".into()),
+                policies: RelayerNetworkPolicy::Evm(policy),
                 ..Default::default()
             },
             provider,
@@ -976,6 +992,67 @@ async fn replace_of_pending_saves_request_without_signing() {
     assert!(data.raw.is_none() && data.hash.is_none());
     let events = h.events.lock().unwrap();
     assert!(events.signs.is_empty() && events.sent.is_empty() && events.jobs.is_empty());
+}
+
+/// Nothing was broadcast for a Pending record, so its replacement takes the market
+/// price even when a minimum bump would not fit under the cap.
+#[tokio::test]
+async fn replace_of_pending_near_cap_uses_market_price() {
+    const GWEI: u128 = 1_000_000_000;
+    for legacy in [true, false] {
+        for status in [TransactionStatus::Pending, TransactionStatus::Submitted] {
+            let mut initial = tx(status.clone());
+            let mut data = initial.network_data.get_evm_transaction_data().unwrap();
+            let mut market = price();
+            if legacy {
+                data.gas_price = Some(95 * GWEI);
+                market.gas_price = Some(80 * GWEI);
+            } else {
+                data.gas_price = None;
+                data.max_fee_per_gas = Some(95 * GWEI);
+                data.max_priority_fee_per_gas = Some(2 * GWEI);
+                market.gas_price = None;
+                market.max_fee_per_gas = Some(80 * GWEI);
+                market.max_priority_fee_per_gas = Some(GWEI);
+            }
+            if status == TransactionStatus::Pending {
+                (data.nonce, data.hash, data.raw) = (None, None, None);
+                (initial.hashes, initial.priced_at) = (vec![], None);
+            }
+            initial.network_data = NetworkTransactionData::Evm(data);
+
+            let policy = RelayerEvmPolicy {
+                gas_price_cap: Some(100 * GWEI),
+                ..Default::default()
+            };
+            let h = Harness::with_policy(initial, false, None, policy).await;
+            h.events.lock().unwrap().market = Some(market.clone());
+
+            let result = h
+                .worker
+                .replace_transaction(h.stored().await, replacement())
+                .await;
+            if status == TransactionStatus::Pending {
+                let data = result
+                    .unwrap()
+                    .network_data
+                    .get_evm_transaction_data()
+                    .unwrap();
+                assert_eq!(data.gas_price, market.gas_price);
+                assert_eq!(data.max_fee_per_gas, market.max_fee_per_gas);
+                assert_eq!(
+                    data.max_priority_fee_per_gas,
+                    market.max_priority_fee_per_gas
+                );
+            } else {
+                // A broadcast transaction still needs the bump, which the cap rules out
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("exceeds gas price cap"));
+            }
+        }
+    }
 }
 
 #[tokio::test]

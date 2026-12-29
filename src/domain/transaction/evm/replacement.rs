@@ -74,7 +74,7 @@ pub fn check_transaction_compatibility(
 /// * `new_evm_data` - The EVM transaction data for the new transaction
 /// * `relayer` - The relayer model for policy validation
 /// * `price_calculator` - The price calculator instance
-/// * `network_lacks_mempool` - Whether the network lacks mempool (skips bump validation)
+/// * `skip_min_bump` - Whether to skip the minimum bump (no mempool, or nothing broadcast yet)
 ///
 /// # Returns
 ///
@@ -84,22 +84,22 @@ pub async fn determine_replacement_pricing<PC: PriceCalculatorTrait>(
     new_evm_data: &EvmTransactionData,
     relayer: &RelayerRepoModel,
     price_calculator: &PC,
-    network_lacks_mempool: bool,
+    skip_min_bump: bool,
 ) -> Result<PriceParams, TransactionError> {
     // Check transaction compatibility first for both paths
     check_transaction_compatibility(old_evm_data, new_evm_data)?;
 
     if has_explicit_prices(new_evm_data) {
         // User provided explicit gas prices - validate they meet bump requirements
-        // Skip validation if network lacks mempool
-        validate_explicit_price_bump(old_evm_data, new_evm_data, relayer, network_lacks_mempool)
+        // Skip the bump check when there is nothing to outbid
+        validate_explicit_price_bump(old_evm_data, new_evm_data, relayer, skip_min_bump)
     } else {
         calculate_replacement_price(
             old_evm_data,
             new_evm_data,
             relayer,
             price_calculator,
-            network_lacks_mempool,
+            skip_min_bump,
         )
         .await
     }
@@ -112,7 +112,7 @@ pub async fn determine_replacement_pricing<PC: PriceCalculatorTrait>(
 /// * `old_evm_data` - The original transaction data
 /// * `new_evm_data` - The new transaction data with explicit prices
 /// * `relayer` - The relayer model for policy validation
-/// * `network_lacks_mempool` - Whether the network lacks mempool (skips bump validation)
+/// * `skip_min_bump` - Whether to skip the minimum bump (no mempool, or nothing broadcast yet)
 ///
 /// # Returns
 ///
@@ -121,7 +121,7 @@ pub fn validate_explicit_price_bump(
     old_evm_data: &EvmTransactionData,
     new_evm_data: &EvmTransactionData,
     relayer: &RelayerRepoModel,
-    network_lacks_mempool: bool,
+    skip_min_bump: bool,
 ) -> Result<PriceParams, TransactionError> {
     // Create price params from the explicit values in the request
     let mut price_params = PriceParams {
@@ -164,8 +164,8 @@ pub fn validate_explicit_price_bump(
         ));
     }
 
-    // Skip bump validation if network lacks mempool
-    if !network_lacks_mempool {
+    // Skip bump validation when there is nothing to outbid
+    if !skip_min_bump {
         validate_price_bump_requirements(old_evm_data, new_evm_data)?;
     }
 
@@ -297,7 +297,7 @@ fn ensure_min_bump_within_cap(
 /// * `new_evm_data` - The new transaction data
 /// * `relayer` - The relayer model for policy validation
 /// * `price_calculator` - The price calculator instance
-/// * `network_lacks_mempool` - Whether the network lacks mempool (skips bump validation)
+/// * `skip_min_bump` - Whether to skip the minimum bump (no mempool, or nothing broadcast yet)
 ///
 /// # Returns
 ///
@@ -307,7 +307,7 @@ pub async fn calculate_replacement_price<PC: PriceCalculatorTrait>(
     new_evm_data: &EvmTransactionData,
     relayer: &RelayerRepoModel,
     price_calculator: &PC,
-    network_lacks_mempool: bool,
+    skip_min_bump: bool,
 ) -> Result<PriceParams, TransactionError> {
     // Determine transaction type based on old transaction and network policy
     let use_legacy = old_evm_data.is_legacy()
@@ -318,8 +318,8 @@ pub async fn calculate_replacement_price<PC: PriceCalculatorTrait>(
         .get_transaction_price_params(new_evm_data, relayer)
         .await?;
 
-    // Skip bump requirements if network lacks mempool
-    if network_lacks_mempool {
+    // Skip bump requirements when there is nothing to outbid
+    if skip_min_bump {
         price_params.is_min_bumped = Some(true);
         return Ok(price_params);
     }
