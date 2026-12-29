@@ -743,8 +743,7 @@ mod tests {
     }
 
     async fn setup_test_repo_with_pool_size(pool_size: usize) -> RedisNetworkRepository {
-        let redis_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
+        let redis_url = crate::repositories::redis_test_url();
         let random_id = Uuid::new_v4().to_string();
         let key_prefix = format!("test_prefix_{random_id}");
 

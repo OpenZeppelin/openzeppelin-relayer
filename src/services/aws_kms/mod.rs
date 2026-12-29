@@ -966,7 +966,38 @@ pub mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn test_kms_client_returns_config_error_when_region_missing() {
+        // Hide the developer's AWS setup (env vars and ~/.aws/config), which would otherwise
+        // supply a region. Restored on drop, also when the test panics.
+        struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                for (name, value) in &self.0 {
+                    match value {
+                        Some(v) => std::env::set_var(name, v),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
+        let vars = [
+            "AWS_REGION",
+            "AWS_DEFAULT_REGION",
+            "AWS_PROFILE",
+            "AWS_CONFIG_FILE",
+            "AWS_SHARED_CREDENTIALS_FILE",
+        ];
+        let _guard = EnvGuard(vars.iter().map(|v| (*v, std::env::var_os(v))).collect());
+        for var in ["AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE"] {
+            std::env::remove_var(var);
+        }
+        std::env::set_var("AWS_CONFIG_FILE", "/nonexistent/aws/config");
+        std::env::set_var(
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "/nonexistent/aws/credentials",
+        );
+
         let config = AwsKmsSignerConfig {
             region: None,
             key_id: "test-key".to_string(),

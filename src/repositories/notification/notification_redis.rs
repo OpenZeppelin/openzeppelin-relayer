@@ -492,15 +492,18 @@ mod tests {
     }
 
     async fn setup_test_repo() -> RedisNotificationRepository {
+        setup_test_repo_with_pool_size(16).await
+    }
+
+    async fn setup_test_repo_with_pool_size(pool_size: usize) -> RedisNotificationRepository {
         // Use a mock Redis URL - in real integration tests, this would connect to a test Redis instance
-        let redis_url = std::env::var("REDIS_TEST_URL")
-            .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+        let redis_url = crate::repositories::redis_test_url();
 
         let cfg = deadpool_redis::Config::from_url(&redis_url);
         let pool = Arc::new(
             cfg.builder()
                 .expect("Failed to create pool builder")
-                .max_size(16)
+                .max_size(pool_size)
                 .runtime(deadpool_redis::Runtime::Tokio1)
                 .build()
                 .expect("Failed to build Redis pool"),
@@ -516,6 +519,34 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "Requires active Redis instance"]
+    async fn test_methods_work_with_single_connection_pool() {
+        let repo = setup_test_repo_with_pool_size(1).await;
+        let id = Uuid::new_v4().to_string();
+        let query = || PaginationQuery {
+            page: 1,
+            per_page: 10,
+        };
+
+        single_conn!("create", repo.create(create_test_notification(&id))).unwrap();
+        single_conn!("get_by_id", repo.get_by_id(id.clone())).unwrap();
+        single_conn!("list_all", repo.list_all()).unwrap();
+        single_conn!("list_paginated", repo.list_paginated(query())).unwrap();
+        single_conn!("count", repo.count()).unwrap();
+        single_conn!("has_entries", repo.has_entries()).unwrap();
+        single_conn!(
+            "update",
+            repo.update(
+                id.clone(),
+                create_test_notification_with_url(&id, "http://localhost:9090/webhook")
+            )
+        )
+        .unwrap();
+        single_conn!("delete_by_id", repo.delete_by_id(id.clone())).unwrap();
+        single_conn!("drop_all_entries", repo.drop_all_entries()).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
     async fn test_new_repository_creation() {
         let repo = setup_test_repo().await;
         assert!(repo.key_prefix.contains("test_prefix"));
@@ -524,8 +555,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "Requires active Redis instance"]
     async fn test_new_repository_empty_prefix_fails() {
-        let redis_url = std::env::var("REDIS_TEST_URL")
-            .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+        let redis_url = crate::repositories::redis_test_url();
         let cfg = deadpool_redis::Config::from_url(&redis_url);
         let pool = Arc::new(
             cfg.builder()
