@@ -2553,8 +2553,10 @@ mod tests {
             let mut relayer_model = ctx.relayer_model.clone();
 
             // Set up empty allowed tokens
-            let mut policy = RelayerStellarPolicy::default();
-            policy.allowed_tokens = Some(vec![]);
+            let policy = RelayerStellarPolicy {
+                allowed_tokens: Some(vec![]),
+                ..Default::default()
+            };
             relayer_model.policies = RelayerNetworkPolicy::Stellar(policy);
 
             let provider = MockStellarProviderTrait::new();
@@ -2596,13 +2598,16 @@ mod tests {
             let mut relayer_model = ctx.relayer_model.clone();
 
             // Set up allowed tokens with a classic asset (USDC)
-            let mut policy = RelayerStellarPolicy::default();
-            policy.allowed_tokens = Some(vec![crate::models::StellarAllowedTokensPolicy {
-                asset: "USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5".to_string(),
-                metadata: None,
-                max_allowed_fee: None,
-                swap_config: None,
-            }]);
+            let policy = RelayerStellarPolicy {
+                allowed_tokens: Some(vec![crate::models::StellarAllowedTokensPolicy {
+                    asset: "USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
+                        .to_string(),
+                    metadata: None,
+                    max_allowed_fee: None,
+                    swap_config: None,
+                }]),
+                ..Default::default()
+            };
             relayer_model.policies = RelayerNetworkPolicy::Stellar(policy);
 
             let provider = MockStellarProviderTrait::new();
@@ -2675,23 +2680,25 @@ mod tests {
             let mut relayer_model = ctx.relayer_model.clone();
 
             // Set up multiple allowed tokens
-            let mut policy = RelayerStellarPolicy::default();
-            policy.allowed_tokens = Some(vec![
-                crate::models::StellarAllowedTokensPolicy {
-                    asset: "USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
-                        .to_string(),
-                    metadata: None,
-                    max_allowed_fee: None,
-                    swap_config: None,
-                },
-                crate::models::StellarAllowedTokensPolicy {
-                    asset: "AQUA:GAHPYWLK6YRN7CVYZOO4H3VDRZ7PVF5UJGLZCSPAEIKJE2XSWF5LAGER"
-                        .to_string(),
-                    metadata: None,
-                    max_allowed_fee: Some(1000000),
-                    swap_config: None,
-                },
-            ]);
+            let policy = RelayerStellarPolicy {
+                allowed_tokens: Some(vec![
+                    crate::models::StellarAllowedTokensPolicy {
+                        asset: "USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5"
+                            .to_string(),
+                        metadata: None,
+                        max_allowed_fee: None,
+                        swap_config: None,
+                    },
+                    crate::models::StellarAllowedTokensPolicy {
+                        asset: "AQUA:GAHPYWLK6YRN7CVYZOO4H3VDRZ7PVF5UJGLZCSPAEIKJE2XSWF5LAGER"
+                            .to_string(),
+                        metadata: None,
+                        max_allowed_fee: Some(1000000),
+                        swap_config: None,
+                    },
+                ]),
+                ..Default::default()
+            };
             relayer_model.policies = RelayerNetworkPolicy::Stellar(policy);
 
             let provider = MockStellarProviderTrait::new();
@@ -2764,13 +2771,15 @@ mod tests {
             let mut relayer_model = ctx.relayer_model.clone();
 
             // Set up allowed tokens with invalid asset format
-            let mut policy = RelayerStellarPolicy::default();
-            policy.allowed_tokens = Some(vec![crate::models::StellarAllowedTokensPolicy {
-                asset: "INVALID_FORMAT".to_string(), // Missing issuer
-                metadata: None,
-                max_allowed_fee: None,
-                swap_config: None,
-            }]);
+            let policy = RelayerStellarPolicy {
+                allowed_tokens: Some(vec![crate::models::StellarAllowedTokensPolicy {
+                    asset: "INVALID_FORMAT".to_string(), // Missing issuer
+                    metadata: None,
+                    max_allowed_fee: None,
+                    swap_config: None,
+                }]),
+                ..Default::default()
+            };
             relayer_model.policies = RelayerNetworkPolicy::Stellar(policy);
 
             let provider = MockStellarProviderTrait::new();
@@ -2856,8 +2865,10 @@ mod tests {
             let mut relayer_model = ctx.relayer_model.clone();
 
             // Set fee_payment_strategy
-            let mut policy = RelayerStellarPolicy::default();
-            policy.fee_payment_strategy = Some(StellarFeePaymentStrategy::User);
+            let policy = RelayerStellarPolicy {
+                fee_payment_strategy: Some(StellarFeePaymentStrategy::User),
+                ..Default::default()
+            };
             relayer_model.policies = RelayerNetworkPolicy::Stellar(policy);
 
             let provider = MockStellarProviderTrait::new();
@@ -3048,12 +3059,14 @@ mod tests {
             let mut relayer_model = ctx.relayer_model.clone();
 
             // Set up swap config without threshold
-            let mut policy = RelayerStellarPolicy::default();
-            policy.swap_config = Some(RelayerStellarSwapConfig {
-                strategies: vec![],
-                min_balance_threshold: None,
-                cron_schedule: None,
-            });
+            let policy = RelayerStellarPolicy {
+                swap_config: Some(RelayerStellarSwapConfig {
+                    strategies: vec![],
+                    min_balance_threshold: None,
+                    cron_schedule: None,
+                }),
+                ..Default::default()
+            };
             relayer_model.policies = RelayerNetworkPolicy::Stellar(policy);
 
             let provider = MockStellarProviderTrait::new();
@@ -3094,12 +3107,14 @@ mod tests {
             let mut relayer_model = ctx.relayer_model.clone();
 
             // Set up swap config with threshold
-            let mut policy = RelayerStellarPolicy::default();
-            policy.swap_config = Some(RelayerStellarSwapConfig {
-                strategies: vec![],
-                min_balance_threshold: Some(1000000), // 1 XLM
-                cron_schedule: None,
-            });
+            let policy = RelayerStellarPolicy {
+                swap_config: Some(RelayerStellarSwapConfig {
+                    strategies: vec![],
+                    min_balance_threshold: Some(1000000), // 1 XLM
+                    cron_schedule: None,
+                }),
+                ..Default::default()
+            };
             relayer_model.policies = RelayerNetworkPolicy::Stellar(policy);
 
             let mut provider = MockStellarProviderTrait::new();
@@ -3158,12 +3173,14 @@ mod tests {
             let mut relayer_model = ctx.relayer_model.clone();
 
             // Set up swap config with threshold
-            let mut policy = RelayerStellarPolicy::default();
-            policy.swap_config = Some(RelayerStellarSwapConfig {
-                strategies: vec![],
-                min_balance_threshold: Some(1000000),
-                cron_schedule: None,
-            });
+            let policy = RelayerStellarPolicy {
+                swap_config: Some(RelayerStellarSwapConfig {
+                    strategies: vec![],
+                    min_balance_threshold: Some(1000000),
+                    cron_schedule: None,
+                }),
+                ..Default::default()
+            };
             relayer_model.policies = RelayerNetworkPolicy::Stellar(policy);
 
             let mut provider = MockStellarProviderTrait::new();
@@ -3315,13 +3332,15 @@ mod tests {
             let mut relayer_model = ctx.relayer_model.clone();
 
             // Set up user fee payment strategy
-            let mut policy = RelayerStellarPolicy::default();
-            policy.fee_payment_strategy = Some(StellarFeePaymentStrategy::User);
-            policy.swap_config = Some(RelayerStellarSwapConfig {
-                strategies: vec![],
-                min_balance_threshold: Some(1000000),
-                cron_schedule: None,
-            });
+            let policy = RelayerStellarPolicy {
+                fee_payment_strategy: Some(StellarFeePaymentStrategy::User),
+                swap_config: Some(RelayerStellarSwapConfig {
+                    strategies: vec![],
+                    min_balance_threshold: Some(1000000),
+                    cron_schedule: None,
+                }),
+                ..Default::default()
+            };
             relayer_model.policies = RelayerNetworkPolicy::Stellar(policy);
 
             let mut provider = MockStellarProviderTrait::new();

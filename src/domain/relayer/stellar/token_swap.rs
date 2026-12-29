@@ -518,24 +518,26 @@ mod tests {
 
     /// Helper function to create a test relayer with user fee payment strategy and swap config
     fn create_test_relayer_with_swap_config() -> RelayerRepoModel {
-        let mut policy = RelayerStellarPolicy::default();
-        policy.fee_payment_strategy = Some(StellarFeePaymentStrategy::User);
-        policy.swap_config = Some(RelayerStellarSwapConfig {
-            strategies: vec![StellarSwapStrategy::OrderBook],
-            min_balance_threshold: None,
-            cron_schedule: None,
-        });
-        policy.allowed_tokens = Some(vec![StellarAllowedTokensPolicy {
-            asset: USDC_ASSET.to_string(),
-            metadata: None,
-            max_allowed_fee: None,
-            swap_config: Some(StellarAllowedTokensSwapConfig {
-                min_amount: Some(1000000),
-                max_amount: Some(100000000),
-                retain_min_amount: Some(1000000),
-                slippage_percentage: Some(1.0),
+        let policy = RelayerStellarPolicy {
+            fee_payment_strategy: Some(StellarFeePaymentStrategy::User),
+            swap_config: Some(RelayerStellarSwapConfig {
+                strategies: vec![StellarSwapStrategy::OrderBook],
+                min_balance_threshold: None,
+                cron_schedule: None,
             }),
-        }]);
+            allowed_tokens: Some(vec![StellarAllowedTokensPolicy {
+                asset: USDC_ASSET.to_string(),
+                metadata: None,
+                max_allowed_fee: None,
+                swap_config: Some(StellarAllowedTokensSwapConfig {
+                    min_amount: Some(1000000),
+                    max_amount: Some(100000000),
+                    retain_min_amount: Some(1000000),
+                    slippage_percentage: Some(1.0),
+                }),
+            }]),
+            ..Default::default()
+        };
 
         RelayerRepoModel {
             id: "test-relayer-id".to_string(),

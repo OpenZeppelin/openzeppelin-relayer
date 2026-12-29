@@ -172,7 +172,7 @@ mod tests {
             "RPC error occurred (code: -32000)",
         );
         let serialized_without =
-            serde_json::to_value(&without_data.error.expect("expected error")).unwrap();
+            serde_json::to_value(without_data.error.expect("expected error")).unwrap();
         assert!(serialized_without.get("data").is_none());
     }
 

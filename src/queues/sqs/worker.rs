@@ -1239,7 +1239,7 @@ mod tests {
     fn test_batch_delete_entry_builder() {
         // Verify DeleteMessageBatchRequestEntry builds correctly with sequential IDs,
         // matching the pattern used in flush_delete_batch.
-        let handles = vec![
+        let handles = [
             "receipt-0".to_string(),
             "receipt-1".to_string(),
             "receipt-2".to_string(),
@@ -1770,8 +1770,7 @@ mod tests {
 
     // ── Constants validation ──────────────────────────────────────────
 
-    #[test]
-    fn test_max_poll_backoff_is_reasonable() {
+    const _: () = {
         assert!(
             MAX_POLL_BACKOFF_SECS >= 10,
             "Max backoff should be at least 10s to avoid tight error loops"
@@ -1780,10 +1779,9 @@ mod tests {
             MAX_POLL_BACKOFF_SECS <= 300,
             "Max backoff should be at most 5 minutes to detect recovery promptly"
         );
-    }
+    };
 
-    #[test]
-    fn test_recovery_probe_every_is_valid() {
+    const _: () = {
         assert!(
             RECOVERY_PROBE_EVERY >= 2,
             "Recovery probe interval must be at least 2 to avoid probing every attempt"
@@ -1792,7 +1790,7 @@ mod tests {
             RECOVERY_PROBE_EVERY <= 10,
             "Recovery probe interval should not be too large or recovery detection is slow"
         );
-    }
+    };
 
     // ── is_fifo_queue_url used consistently ───────────────────────────
 

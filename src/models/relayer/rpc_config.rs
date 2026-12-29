@@ -281,11 +281,7 @@ mod tests {
     fn test_get_weight_returns_weight_value() {
         let url = "https://example.com".to_string();
         let weight: u8 = 10;
-        let config = RpcConfig {
-            url,
-            weight,
-            ..Default::default()
-        };
+        let config = RpcConfig { url, weight };
 
         assert_eq!(config.get_weight(), weight);
     }

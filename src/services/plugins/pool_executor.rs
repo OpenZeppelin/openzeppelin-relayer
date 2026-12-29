@@ -2925,9 +2925,9 @@ mod tests {
 
     #[test]
     fn test_format_return_value_float() {
-        let value = Some(serde_json::json!(3.14159));
+        let value = Some(serde_json::json!(1.23456));
         let result = PoolManager::format_return_value(value);
-        assert!(result.contains("3.14159"));
+        assert!(result.contains("1.23456"));
     }
 
     #[test]

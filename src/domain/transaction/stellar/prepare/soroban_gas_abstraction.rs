@@ -882,9 +882,9 @@ mod tests {
         apply_resource_buffer(&mut resources);
 
         // Should saturate at u32::MAX, not overflow
-        assert!(resources.instructions <= u32::MAX);
-        assert!(resources.disk_read_bytes <= u32::MAX);
-        assert!(resources.write_bytes <= u32::MAX);
+        assert_eq!(resources.instructions, u32::MAX);
+        assert_eq!(resources.disk_read_bytes, u32::MAX);
+        assert_eq!(resources.write_bytes, u32::MAX);
     }
 
     #[test]
@@ -1225,7 +1225,7 @@ mod tests {
         let envelope = create_invoke_host_function_envelope(vec![original_auth]);
 
         let new_auth = create_source_account_auth_entry();
-        let result = build_simulation_envelope(&envelope, &vec![new_auth]);
+        let result = build_simulation_envelope(&envelope, &[new_auth]);
 
         assert!(result.is_ok());
 
@@ -1251,7 +1251,7 @@ mod tests {
         }
 
         let new_auth = create_source_account_auth_entry();
-        let result = build_simulation_envelope(&envelope, &vec![new_auth]);
+        let result = build_simulation_envelope(&envelope, &[new_auth]);
 
         assert!(result.is_ok());
         let sim_envelope = result.unwrap();

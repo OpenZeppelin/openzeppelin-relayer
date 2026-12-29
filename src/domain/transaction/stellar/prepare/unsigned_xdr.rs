@@ -991,13 +991,15 @@ mod tests {
             signatures: vec![].try_into().unwrap(),
         });
 
-        let mut policy = RelayerStellarPolicy::default();
-        policy.allowed_tokens = Some(vec![crate::models::StellarAllowedTokensPolicy {
-            asset: format!("USDC:{TEST_PK_2}"),
-            metadata: None,
-            swap_config: None,
-            max_allowed_fee: None,
-        }]);
+        let policy = RelayerStellarPolicy {
+            allowed_tokens: Some(vec![crate::models::StellarAllowedTokensPolicy {
+                asset: format!("USDC:{TEST_PK_2}"),
+                metadata: None,
+                swap_config: None,
+                max_allowed_fee: None,
+            }]),
+            ..Default::default()
+        };
 
         let result = is_valid_swap_transaction(&envelope, relayer_address, &policy);
         assert!(result.is_ok());
@@ -1136,13 +1138,15 @@ mod tests {
             signatures: vec![].try_into().unwrap(),
         });
 
-        let mut policy = RelayerStellarPolicy::default();
-        policy.allowed_tokens = Some(vec![crate::models::StellarAllowedTokensPolicy {
-            asset: format!("USDC:{TEST_PK_2}"),
-            metadata: None,
-            swap_config: None,
-            max_allowed_fee: None,
-        }]);
+        let policy = RelayerStellarPolicy {
+            allowed_tokens: Some(vec![crate::models::StellarAllowedTokensPolicy {
+                asset: format!("USDC:{TEST_PK_2}"),
+                metadata: None,
+                swap_config: None,
+                max_allowed_fee: None,
+            }]),
+            ..Default::default()
+        };
 
         let result = is_valid_swap_transaction(&envelope, relayer_address, &policy);
         assert!(result.is_ok());
@@ -2065,8 +2069,10 @@ mod xdr_transaction_tests {
         stellar_data.transaction_input = TransactionInput::UnsignedXdr(xdr);
 
         // Create a policy with User fee payment strategy (gasless mode)
-        let mut policy = RelayerStellarPolicy::default();
-        policy.fee_payment_strategy = Some(StellarFeePaymentStrategy::User);
+        let policy = RelayerStellarPolicy {
+            fee_payment_strategy: Some(StellarFeePaymentStrategy::User),
+            ..Default::default()
+        };
 
         // Call process_unsigned_xdr directly with the policy
         let dex_service = MockStellarDexServiceTrait::new();

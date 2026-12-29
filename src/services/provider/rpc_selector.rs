@@ -508,7 +508,6 @@ mod tests {
         let configs = vec![RpcConfig {
             url: "https://example.com/rpc".to_string(),
             weight: 1,
-            ..Default::default()
         }];
 
         let excluded = HashSet::new();
@@ -522,17 +521,14 @@ mod tests {
             RpcConfig {
                 url: "https://example1.com/rpc".to_string(),
                 weight: 5,
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://example2.com/rpc".to_string(),
                 weight: 5,
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://example3.com/rpc".to_string(),
                 weight: 5,
-                ..Default::default()
             },
         ];
 
@@ -547,17 +543,14 @@ mod tests {
             RpcConfig {
                 url: "https://example1.com/rpc".to_string(),
                 weight: 1,
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://example2.com/rpc".to_string(),
                 weight: 2,
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://example3.com/rpc".to_string(),
                 weight: 3,
-                ..Default::default()
             },
         ];
 
@@ -572,17 +565,14 @@ mod tests {
             RpcConfig {
                 url: "https://example1.com/rpc".to_string(),
                 weight: 1,
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://example2.com/rpc".to_string(),
                 weight: 2,
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://example3.com/rpc".to_string(),
                 weight: 3,
-                ..Default::default()
             },
         ];
 
@@ -612,7 +602,6 @@ mod tests {
         let configs = vec![RpcConfig {
             url: "https://example.com/rpc".to_string(),
             weight: 1,
-            ..Default::default()
         }];
 
         let result = RpcSelector::new_with_defaults(configs);
@@ -627,12 +616,10 @@ mod tests {
             RpcConfig {
                 url: "https://example1.com/rpc".to_string(),
                 weight: 5,
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://example2.com/rpc".to_string(),
                 weight: 5,
-                ..Default::default()
             },
         ];
 
@@ -648,12 +635,10 @@ mod tests {
             RpcConfig {
                 url: "https://example1.com/rpc".to_string(),
                 weight: 1,
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://example2.com/rpc".to_string(),
                 weight: 3,
-                ..Default::default()
             },
         ];
 
@@ -668,7 +653,6 @@ mod tests {
         let configs = vec![RpcConfig {
             url: "https://example.com/rpc".to_string(),
             weight: 1,
-            ..Default::default()
         }];
 
         let selector = RpcSelector::new_with_defaults(configs).unwrap();
@@ -684,12 +668,10 @@ mod tests {
             RpcConfig {
                 url: "https://example1.com/rpc".to_string(),
                 weight: 1,
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://example2.com/rpc".to_string(),
                 weight: 1,
-                ..Default::default()
             },
         ];
 
@@ -712,7 +694,6 @@ mod tests {
         let configs = vec![RpcConfig {
             url: "https://example.com/rpc".to_string(),
             weight: 1,
-            ..Default::default()
         }];
 
         let selector = RpcSelector::new_with_defaults(configs).unwrap();
@@ -730,7 +711,6 @@ mod tests {
         let configs = vec![RpcConfig {
             url: "https://example.com/rpc".to_string(),
             weight: 1,
-            ..Default::default()
         }];
 
         let selector = RpcSelector::new_with_defaults(configs).unwrap();
@@ -753,12 +733,10 @@ mod tests {
             RpcConfig {
                 url: "https://example1.com/rpc".to_string(),
                 weight: 1,
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://example2.com/rpc".to_string(),
                 weight: 3,
-                ..Default::default()
             },
         ];
 
@@ -788,7 +766,6 @@ mod tests {
         let configs = vec![RpcConfig {
             url: "https://test-single-provider.example.com/rpc".to_string(),
             weight: 1,
-            ..Default::default()
         }];
 
         // Create selector with threshold=1 for testing
@@ -822,17 +799,14 @@ mod tests {
             RpcConfig {
                 url: "https://test-multi1.example.com/rpc".to_string(),
                 weight: 5,
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://test-multi2.example.com/rpc".to_string(),
                 weight: 5,
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://test-multi3.example.com/rpc".to_string(),
                 weight: 5,
-                ..Default::default()
             },
         ];
 
@@ -888,12 +862,10 @@ mod tests {
             RpcConfig {
                 url: "https://test-weighted1.example.com/rpc".to_string(),
                 weight: 1, // Low weight
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://test-weighted2.example.com/rpc".to_string(),
                 weight: 10, // High weight
-                ..Default::default()
             },
         ];
 
@@ -937,7 +909,6 @@ mod tests {
         let configs = vec![RpcConfig {
             url: "https://example.com/rpc".to_string(),
             weight: 1,
-            ..Default::default()
         }];
         let selector = RpcSelector::new_with_defaults(configs).unwrap();
         assert_eq!(selector.provider_count(), 1);
@@ -947,17 +918,14 @@ mod tests {
             RpcConfig {
                 url: "https://example1.com/rpc".to_string(),
                 weight: 1,
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://example2.com/rpc".to_string(),
                 weight: 2,
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://example3.com/rpc".to_string(),
                 weight: 3,
-                ..Default::default()
             },
         ];
         let selector = RpcSelector::new_with_defaults(configs).unwrap();
@@ -974,17 +942,14 @@ mod tests {
             RpcConfig {
                 url: "https://test-available1.example.com/rpc".to_string(),
                 weight: 1,
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://test-available2.example.com/rpc".to_string(),
                 weight: 2,
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://test-available3.example.com/rpc".to_string(),
                 weight: 3,
-                ..Default::default()
             },
         ];
 
@@ -1111,17 +1076,14 @@ mod tests {
             RpcConfig {
                 url: "https://test-wrr1.example.com/rpc".to_string(),
                 weight: 10, // High weight
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://test-wrr2.example.com/rpc".to_string(),
                 weight: 1, // Low weight
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://test-wrr3.example.com/rpc".to_string(),
                 weight: 1, // Low weight
-                ..Default::default()
             },
         ];
 
@@ -1170,12 +1132,10 @@ mod tests {
             RpcConfig {
                 url: "https://example1.com/rpc".to_string(),
                 weight: 0, // Zero weight
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://example2.com/rpc".to_string(),
                 weight: 5, // Normal weight
-                ..Default::default()
             },
         ];
 
@@ -1202,12 +1162,10 @@ mod tests {
             RpcConfig {
                 url: "https://example1.com/rpc".to_string(),
                 weight: 100, // Very high weight
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://example2.com/rpc".to_string(),
                 weight: 1, // Very low weight
-                ..Default::default()
             },
         ];
 
@@ -1305,12 +1263,10 @@ mod tests {
                 RpcConfig {
                     url: "https://test-rate-limit1.example.com".to_string(),
                     weight: 100,
-                    ..Default::default()
                 },
                 RpcConfig {
                     url: "https://test-rate-limit2.example.com".to_string(),
                     weight: 100,
-                    ..Default::default()
                 },
             ];
 
@@ -1371,12 +1327,10 @@ mod tests {
                 RpcConfig {
                     url: "https://test-weighted-rl1.example.com".to_string(),
                     weight: 80, // Higher weight, should be preferred
-                    ..Default::default()
                 },
                 RpcConfig {
                     url: "https://test-weighted-rl2.example.com".to_string(),
                     weight: 20, // Lower weight
-                    ..Default::default()
                 },
             ];
 
@@ -1434,12 +1388,10 @@ mod tests {
                 RpcConfig {
                     url: "https://test-recovery1.example.com".to_string(),
                     weight: 100,
-                    ..Default::default()
                 },
                 RpcConfig {
                     url: "https://test-recovery2.example.com".to_string(),
                     weight: 100,
-                    ..Default::default()
                 },
             ];
 
@@ -1476,12 +1428,10 @@ mod tests {
                 RpcConfig {
                     url: "https://test-both-rl1.example.com".to_string(),
                     weight: 100,
-                    ..Default::default()
                 },
                 RpcConfig {
                     url: "https://test-both-rl2.example.com".to_string(),
                     weight: 100,
-                    ..Default::default()
                 },
             ];
 
@@ -1520,17 +1470,14 @@ mod tests {
                 RpcConfig {
                     url: "https://test-rr-fallback1.example.com".to_string(),
                     weight: 100,
-                    ..Default::default()
                 },
                 RpcConfig {
                     url: "https://test-rr-fallback2.example.com".to_string(),
                     weight: 100,
-                    ..Default::default()
                 },
                 RpcConfig {
                     url: "https://test-rr-fallback3.example.com".to_string(),
                     weight: 100,
-                    ..Default::default()
                 },
             ];
 
@@ -1578,17 +1525,14 @@ mod tests {
                 RpcConfig {
                     url: "https://provider1.com".to_string(),
                     weight: 1,
-                    ..Default::default()
                 },
                 RpcConfig {
                     url: "https://provider2.com".to_string(),
                     weight: 1,
-                    ..Default::default()
                 },
                 RpcConfig {
                     url: "https://provider3.com".to_string(),
                     weight: 1,
-                    ..Default::default()
                 },
             ];
 
@@ -1613,12 +1557,10 @@ mod tests {
                 RpcConfig {
                     url: "https://provider1.com".to_string(),
                     weight: 1,
-                    ..Default::default()
                 },
                 RpcConfig {
                     url: "https://provider2.com".to_string(),
                     weight: 1,
-                    ..Default::default()
                 },
             ];
 
@@ -1683,7 +1625,6 @@ mod tests {
             let configs = vec![RpcConfig {
                 url: "https://single-provider.com".to_string(),
                 weight: 1,
-                ..Default::default()
             }];
 
             let selector = RpcSelector::new_with_defaults(configs).unwrap();
@@ -1709,12 +1650,10 @@ mod tests {
                 RpcConfig {
                     url: "https://provider1.com".to_string(),
                     weight: 1,
-                    ..Default::default()
                 },
                 RpcConfig {
                     url: "https://provider2.com".to_string(),
                     weight: 1,
-                    ..Default::default()
                 },
             ];
 
@@ -1742,17 +1681,14 @@ mod tests {
                 RpcConfig {
                     url: "https://provider1.com".to_string(),
                     weight: 10,
-                    ..Default::default()
                 },
                 RpcConfig {
                     url: "https://provider2.com".to_string(),
                     weight: 1,
-                    ..Default::default()
                 },
                 RpcConfig {
                     url: "https://provider3.com".to_string(),
                     weight: 1,
-                    ..Default::default()
                 },
             ];
 

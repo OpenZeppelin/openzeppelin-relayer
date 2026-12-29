@@ -1056,7 +1056,7 @@ mod tests {
 
         assert_eq!(queue_urls.len(), 8);
         // Standard queue URLs should NOT end with .fifo
-        for (_, url) in &queue_urls {
+        for url in queue_urls.values() {
             assert!(
                 !url.ends_with(".fifo"),
                 "Standard queue URL should not end with .fifo: {url}"
@@ -1158,32 +1158,32 @@ mod tests {
     #[test]
     fn test_resolve_queue_type_explicit_standard() {
         let result = resolve_queue_type("standard", None, REF_STD, REF_FIFO);
-        assert_eq!(result.unwrap(), false);
+        assert!(!result.unwrap());
     }
 
     #[test]
     fn test_resolve_queue_type_explicit_fifo() {
         let result = resolve_queue_type("fifo", None, REF_STD, REF_FIFO);
-        assert_eq!(result.unwrap(), true);
+        assert!(result.unwrap());
     }
 
     #[test]
     fn test_resolve_queue_type_explicit_ignores_probes() {
         // Even if probes say FIFO exists, explicit "standard" wins
         let result = resolve_queue_type("standard", Some((false, true)), REF_STD, REF_FIFO);
-        assert_eq!(result.unwrap(), false);
+        assert!(!result.unwrap());
     }
 
     #[test]
     fn test_resolve_queue_type_auto_standard_only() {
         let result = resolve_queue_type("auto", Some((true, false)), REF_STD, REF_FIFO);
-        assert_eq!(result.unwrap(), false);
+        assert!(!result.unwrap());
     }
 
     #[test]
     fn test_resolve_queue_type_auto_fifo_only() {
         let result = resolve_queue_type("auto", Some((false, true)), REF_STD, REF_FIFO);
-        assert_eq!(result.unwrap(), true);
+        assert!(result.unwrap());
     }
 
     #[test]

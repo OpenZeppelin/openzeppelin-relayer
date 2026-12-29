@@ -124,6 +124,7 @@ impl CrudTestRelayer {
                 whitelist_receivers: None,
                 eip1559_pricing: None,
                 private_transactions: None,
+                include_revert_data: None,
             })),
             RelayerNetworkType::Solana => {
                 Some(CreateRelayerPolicyRequest::Solana(RelayerSolanaPolicy {

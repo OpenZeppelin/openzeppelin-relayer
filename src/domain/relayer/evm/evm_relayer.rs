@@ -975,7 +975,7 @@ mod tests {
         assert!(result.is_ok());
         let (scheduled_at, retry_delay) = scheduled_check.lock().unwrap().unwrap();
         let scheduled_at = scheduled_at.unwrap();
-        assert!(scheduled_at >= before + 1);
+        assert!(scheduled_at > before);
         assert!(scheduled_at <= after + 1);
         assert_eq!(retry_delay, 5);
     }

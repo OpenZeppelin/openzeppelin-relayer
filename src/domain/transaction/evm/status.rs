@@ -3640,7 +3640,7 @@ pub(super) mod tests {
                 .job_producer
                 .expect_produce_relayer_health_check_job()
                 .withf(|job, _| {
-                    job.metadata.as_ref().map_or(false, |m| {
+                    job.metadata.as_ref().is_some_and(|m| {
                         m.get("health_check_action") == Some(&"nonce_health".to_string())
                     })
                 })
@@ -4151,7 +4151,7 @@ pub(super) mod tests {
                 .job_producer
                 .expect_produce_relayer_health_check_job()
                 .withf(|job, _| {
-                    job.metadata.as_ref().map_or(false, |m| {
+                    job.metadata.as_ref().is_some_and(|m| {
                         m.get("health_check_action") == Some(&"nonce_health".to_string())
                     })
                 })
@@ -6019,7 +6019,7 @@ pub(super) mod tests {
                 .expect_produce_relayer_health_check_job()
                 .withf(|job, scheduled_on| {
                     job.relayer_id == "test-relayer-id"
-                        && job.metadata.as_ref().map_or(false, |m| {
+                        && job.metadata.as_ref().is_some_and(|m| {
                             m.get("health_check_action") == Some(&"nonce_health".to_string())
                         })
                         && scheduled_on.is_none()
@@ -6737,7 +6737,7 @@ pub(super) mod tests {
                     let _ = evm.resubmit_transaction(cur).await;
                 }
                 let new_hinted = c.hinted_status_jobs.load(Ordering::SeqCst) - hinted_before;
-                live.extend(std::iter::repeat(true).take(new_hinted));
+                live.extend(std::iter::repeat_n(true, new_hinted));
                 if is_final_state(&state.lock().unwrap().status) {
                     live.clear();
                 }

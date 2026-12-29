@@ -518,7 +518,7 @@ mod tests {
         let headers = extract_headers(&req);
 
         assert_eq!(headers.get("x-ok"), Some(&vec!["ok".to_string()]));
-        assert!(headers.get("x-non-utf8").is_none());
+        assert!(!headers.contains_key("x-non-utf8"));
     }
 
     #[actix_web::test]

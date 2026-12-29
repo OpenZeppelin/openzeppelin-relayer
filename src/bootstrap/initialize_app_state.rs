@@ -432,8 +432,6 @@ mod tests {
         let _ = &repos.transaction_counter;
         let _ = &repos.plugin;
         let _ = &repos.api_key;
-
-        // If we get here, all fields exist
-        assert!(true);
+        // Compiling the field accesses above is the check.
     }
 }

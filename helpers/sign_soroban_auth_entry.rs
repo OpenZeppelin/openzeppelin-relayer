@@ -162,7 +162,7 @@ fn sign_auth_entry(
         .wrap_err("Failed to serialize preimage")?;
     let preimage_hash = Sha256::digest(&preimage_xdr);
 
-    eprintln!("Preimage hash: {}", hex::encode(&preimage_hash));
+    eprintln!("Preimage hash: {}", hex::encode(preimage_hash));
 
     // 8. Sign the hash
     let signature = signing_key.sign(&preimage_hash);

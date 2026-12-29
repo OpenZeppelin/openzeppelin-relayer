@@ -2071,7 +2071,6 @@ mod tests {
         relayer.custom_rpc_urls = Some(vec![crate::models::RpcConfig {
             url: "https://custom-rpc.example.com".to_string(),
             weight: 50,
-            ..Default::default()
         }]);
         let app_state =
             create_mock_app_state(None, Some(vec![relayer]), None, None, None, None).await;

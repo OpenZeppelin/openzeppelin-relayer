@@ -518,8 +518,7 @@ mod tests {
         let concurrency_based = (max_concurrency / 200).max(cpu_count);
         let nodejs_pool_max_threads = memory_based_max
             .min(concurrency_based)
-            .max(DEFAULT_POOL_MAX_THREADS_FLOOR)
-            .min(32);
+            .clamp(DEFAULT_POOL_MAX_THREADS_FLOOR, 32);
 
         assert_eq!(pool_max_connections, 10);
         assert_eq!(socket_max_connections, 15); // 1.5x
@@ -546,8 +545,7 @@ mod tests {
         let concurrency_based = (max_concurrency / 200).max(cpu_count);
         let nodejs_pool_max_threads = memory_based_max
             .min(concurrency_based)
-            .max(DEFAULT_POOL_MAX_THREADS_FLOOR)
-            .min(32);
+            .clamp(DEFAULT_POOL_MAX_THREADS_FLOOR, 32);
 
         assert_eq!(socket_max_connections, 1500); // 1.5x
         assert_eq!(pool_max_queue_size, 2000); // 2x
@@ -577,8 +575,7 @@ mod tests {
         let concurrency_based = (max_concurrency / 200).max(cpu_count);
         let nodejs_pool_max_threads = memory_based_max
             .min(concurrency_based)
-            .max(DEFAULT_POOL_MAX_THREADS_FLOOR)
-            .min(32);
+            .clamp(DEFAULT_POOL_MAX_THREADS_FLOOR, 32);
 
         assert_eq!(socket_max_connections, 15000); // 1.5x
         assert_eq!(pool_max_queue_size, 20000); // 2x
@@ -589,21 +586,23 @@ mod tests {
 
         // Concurrent tasks per worker
         let base_tasks = max_concurrency / nodejs_pool_max_threads;
-        let derived_concurrent_tasks = ((base_tasks as f64 * CONCURRENT_TASKS_HEADROOM_MULTIPLIER)
-            as usize)
-            .max(DEFAULT_POOL_CONCURRENT_TASKS_PER_WORKER)
-            .min(MAX_CONCURRENT_TASKS_PER_WORKER);
+        let derived_concurrent_tasks =
+            ((base_tasks as f64 * CONCURRENT_TASKS_HEADROOM_MULTIPLIER) as usize).clamp(
+                DEFAULT_POOL_CONCURRENT_TASKS_PER_WORKER,
+                MAX_CONCURRENT_TASKS_PER_WORKER,
+            );
         // Should be capped at MAX_CONCURRENT_TASKS_PER_WORKER
         assert!(derived_concurrent_tasks <= MAX_CONCURRENT_TASKS_PER_WORKER);
     }
 
     #[test]
     fn test_validation_catches_invalid_config() {
-        let mut config = PluginConfig::default();
-
         // Test that validation catches pool > socket connections
-        config.pool_max_connections = 1000;
-        config.socket_max_connections = 500;
+        let config = PluginConfig {
+            pool_max_connections: 1000,
+            socket_max_connections: 500,
+            ..Default::default()
+        };
 
         let result = std::panic::catch_unwind(|| {
             config.validate();
@@ -616,11 +615,12 @@ mod tests {
 
     #[test]
     fn test_validation_catches_invalid_threads() {
-        let mut config = PluginConfig::default();
-
         // Test that validation catches min > max threads
-        config.nodejs_pool_min_threads = 64;
-        config.nodejs_pool_max_threads = 8;
+        let config = PluginConfig {
+            nodejs_pool_min_threads: 64,
+            nodejs_pool_max_threads: 8,
+            ..Default::default()
+        };
 
         let result = std::panic::catch_unwind(|| {
             config.validate();

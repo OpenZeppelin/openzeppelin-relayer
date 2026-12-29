@@ -990,12 +990,10 @@ mod tests {
             RpcConfig {
                 url: "https://custom-rpc1.example.com".to_string(),
                 weight: 1,
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://custom-rpc2.example.com".to_string(),
                 weight: 1,
-                ..Default::default()
             },
         ];
         let result = get_network_provider(&network, Some(custom_urls));
@@ -1051,12 +1049,10 @@ mod tests {
             RpcConfig {
                 url: "https://custom-rpc1.example.com".to_string(),
                 weight: 1,
-                ..Default::default()
             },
             RpcConfig {
                 url: "https://custom-rpc2.example.com".to_string(),
                 weight: 1,
-                ..Default::default()
             },
         ];
         let result = get_network_provider(&network, Some(custom_urls));

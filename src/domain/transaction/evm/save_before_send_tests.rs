@@ -691,9 +691,10 @@ async fn cancel_failed_enqueue_and_lost_cancel_reply_recover_without_wait() {
             [TransactionCommand::Resubmit]
         ));
         h.run_job(TransactionCommand::Resubmit).await;
-        let events = h.events.lock().unwrap();
-        assert_eq!(events.sent, [events.signs[0].clone()]);
-        drop(events);
+        {
+            let events = h.events.lock().unwrap();
+            assert_eq!(events.sent, [events.signs[0].clone()]);
+        }
         assert_eq!(h.stored().await.hashes, ["A", "H1"]);
         assert!(h.stored().await.sent_at.is_some());
         assert!(h.stored().await.priced_at.is_some());
@@ -720,10 +721,11 @@ async fn stale_submit_after_clean_cancel_sends_only_noop() {
     ] {
         h.run_job(command).await;
     }
-    let events = h.events.lock().unwrap();
-    assert_eq!(events.signs.len(), 1);
-    assert!(events.sent.iter().all(|raw| raw == &events.signs[0]));
-    drop(events);
+    {
+        let events = h.events.lock().unwrap();
+        assert_eq!(events.signs.len(), 1);
+        assert!(events.sent.iter().all(|raw| raw == &events.signs[0]));
+    }
     assert!(is_noop(
         &h.stored()
             .await

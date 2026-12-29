@@ -1070,7 +1070,6 @@ mod tests {
         RpcConfig {
             url: "https://api.devnet.solana.com".to_string(),
             weight: 1,
-            ..Default::default()
         }
     }
 
@@ -1147,7 +1146,6 @@ mod tests {
         let configs = vec![RpcConfig {
             url: "invalid-url".to_string(),
             weight: 1,
-            ..Default::default()
         }];
         let timeout = 30;
 
@@ -1166,7 +1164,6 @@ mod tests {
         let configs = vec![RpcConfig {
             url: "invalid-url".to_string(),
             weight: 1,
-            ..Default::default()
         }];
         let timeout = 30;
         let commitment = CommitmentConfig::finalized();
@@ -1189,7 +1186,6 @@ mod tests {
             RpcConfig {
                 url: "https://api.mainnet-beta.solana.com".to_string(),
                 weight: 1,
-                ..Default::default()
             },
         ];
         let timeout = 30;
@@ -1285,7 +1281,6 @@ mod tests {
         let configs = vec![RpcConfig {
             url: "https://api.mainnet-beta.solana.com".to_string(),
             weight: 1,
-            ..Default::default()
         }];
         let timeout = 30;
         let provider = SolanaProvider::new(create_test_provider_config(configs, timeout)).unwrap();
@@ -1360,7 +1355,6 @@ mod tests {
             RpcConfig {
                 url: "https://api.mainnet-beta.solana.com".to_string(),
                 weight: 2,
-                ..Default::default()
             },
         ];
         let timeout = 30;
@@ -1384,7 +1378,6 @@ mod tests {
         let configs = vec![RpcConfig {
             url: "https://api.devnet.solana.com".to_string(),
             weight: 1,
-            ..Default::default()
         }];
         let provider = SolanaProvider::new(create_test_provider_config(configs, 10)).unwrap();
         let result = provider.initialize_provider("https://api.devnet.solana.com");
@@ -1401,7 +1394,6 @@ mod tests {
         let configs = vec![RpcConfig {
             url: "https://api.devnet.solana.com".to_string(),
             weight: 1,
-            ..Default::default()
         }];
         let provider = SolanaProvider::new(create_test_provider_config(configs, 10)).unwrap();
         let result = provider.initialize_provider("not-a-valid-url");
