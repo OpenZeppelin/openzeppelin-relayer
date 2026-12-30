@@ -300,7 +300,7 @@ where
                 .map(|mut stellar_data| {
                     // Update fee if available
                     if let Some(tx_result) = provider_response.result.as_ref() {
-                        stellar_data = stellar_data.with_fee(tx_result.fee_charged as u32);
+                        stellar_data = stellar_data.with_fee(tx_result.fee_charged);
                     }
 
                     // Extract transaction result XDR from result_meta if available
@@ -978,6 +978,57 @@ mod tests {
             assert_eq!(handled_tx.id, "tx-confirm-this");
             assert_eq!(handled_tx.status, TransactionStatus::Confirmed);
             assert!(handled_tx.confirmed_at.is_some());
+        }
+
+        #[tokio::test]
+        async fn handle_stellar_success_keeps_fee_charged_above_u32() {
+            let fee_charged = 8_043_041_275i64;
+            let relayer = create_test_relayer();
+            let mut mocks = default_test_mocks();
+            let tx = create_test_transaction(&relayer.id);
+
+            let stored_tx = tx.clone();
+            mocks
+                .tx_repo
+                .expect_partial_update()
+                .times(1)
+                .returning(move |_, update| {
+                    let mut updated_tx = stored_tx.clone();
+                    updated_tx.status = update.status.unwrap();
+                    updated_tx.network_data = update.network_data.unwrap();
+                    Ok(updated_tx)
+                });
+            mocks
+                .job_producer
+                .expect_produce_send_notification_job()
+                .returning(|_, _| Box::pin(async { Ok(()) }));
+            mocks
+                .tx_repo
+                .expect_find_by_status_paginated()
+                .returning(|_, _, _, _| {
+                    Ok(PaginatedResult {
+                        items: vec![],
+                        total: 0,
+                        page: 1,
+                        per_page: 1,
+                    })
+                });
+
+            let mut response = dummy_get_transaction_response("SUCCESS");
+            response.result = Some(stellar_xdr::TransactionResult {
+                fee_charged,
+                result: stellar_xdr::TransactionResultResult::TxSuccess(vec![].try_into().unwrap()),
+                ext: stellar_xdr::TransactionResultExt::V0,
+            });
+
+            let handler = make_stellar_tx_handler(relayer, mocks);
+            let confirmed = handler.handle_stellar_success(tx, response).await.unwrap();
+
+            let data = confirmed
+                .network_data
+                .get_stellar_transaction_data()
+                .unwrap();
+            assert_eq!(data.fee, Some(fee_charged));
         }
 
         #[tokio::test]

@@ -100,7 +100,7 @@ where
             // For non-simulated transactions, ensure fee is set to default
             let op_count = extract_operations(&unsigned_env)?.len() as u32;
             let fee = STELLAR_DEFAULT_TRANSACTION_FEE * op_count;
-            stellar_data.with_fee(fee)
+            stellar_data.with_fee(i64::from(fee))
         }
     };
 

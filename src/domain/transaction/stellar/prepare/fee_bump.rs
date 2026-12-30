@@ -71,10 +71,9 @@ where
 
     // Step 4: Build the fee-bump envelope (relayer pays XLM fee)
     let fee_bump_envelope =
-        build_fee_bump_envelope(inner_envelope.clone(), relayer_address, required_fee as i64)
-            .map_err(|e| {
-                TransactionError::ValidationError(format!("Cannot create fee-bump envelope: {e}"))
-            })?;
+        build_fee_bump_envelope(inner_envelope.clone(), relayer_address, required_fee).map_err(
+            |e| TransactionError::ValidationError(format!("Cannot create fee-bump envelope: {e}")),
+        )?;
 
     // Step 5: Sign the fee-bump transaction
     let signed_stellar_data =
@@ -536,6 +535,50 @@ mod signed_xdr_tests {
             }
         } else {
             panic!("Expected Stellar transaction data");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_process_fee_bump_keeps_max_fee_above_u32() {
+        let max_fee = 8_100_000_000i64;
+        let mut signer = crate::services::signer::MockSigner::new();
+        signer.expect_sign_transaction().returning(|_| {
+            Box::pin(async {
+                Ok(SignTransactionResponse::Stellar(
+                    crate::domain::SignTransactionResponseStellar {
+                        signature: dummy_signature(),
+                    },
+                ))
+            })
+        });
+
+        let mut stellar_data = create_test_transaction("relayer-1")
+            .network_data
+            .get_stellar_transaction_data()
+            .unwrap();
+        stellar_data.transaction_input = TransactionInput::SignedXdr {
+            xdr: create_signed_v1_envelope(TEST_PK_2, TEST_PK)
+                .to_xdr_base64(Limits::none())
+                .unwrap(),
+            max_fee,
+        };
+
+        let data = process_fee_bump(
+            TEST_PK,
+            stellar_data,
+            &crate::services::provider::MockStellarProviderTrait::new(),
+            &signer,
+            None,
+            &crate::services::stellar_dex::MockStellarDexServiceTrait::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(data.fee, Some(max_fee));
+        let xdr = data.signed_envelope_xdr.unwrap();
+        match TransactionEnvelope::from_xdr_base64(xdr, Limits::none()).unwrap() {
+            TransactionEnvelope::TxFeeBump(fee_bump) => assert_eq!(fee_bump.tx.fee, max_fee),
+            _ => panic!("Should be a fee-bump envelope"),
         }
     }
 

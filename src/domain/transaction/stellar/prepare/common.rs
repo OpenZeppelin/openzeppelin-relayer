@@ -209,13 +209,14 @@ pub async fn ensure_minimum_fee(
 /// the resource fee is carried once and only the inclusion-fee rate scales with
 /// the extra fee-bump operation.
 ///
-/// Returns `max_fee` as u32 when sufficient, or an error if it falls below the
-/// required fee-bump minimum.
+/// Returns `max_fee` when sufficient, or an error if it falls below the required
+/// fee-bump minimum. Unlike a regular transaction fee (uint32), the fee-bump fee
+/// is an int64 in the protocol, so it can carry a larger Soroban resource fee.
 pub async fn calculate_fee_bump_required_fee<P>(
     inner_envelope: &TransactionEnvelope,
     max_fee: i64,
     provider: &P,
-) -> Result<u32, TransactionError>
+) -> Result<i64, TransactionError>
 where
     P: StellarProviderTrait + Send + Sync,
 {
@@ -244,7 +245,7 @@ where
             inner_tx_fee, existing_resource_fee, fee_bump_num_ops, inner_num_ops, required_fee
         );
 
-        return validated_max_fee_as_u32(max_fee, required_fee);
+        return validated_max_fee(max_fee, required_fee);
     }
 
     let resource_fee = match simulate_if_needed(inner_envelope, provider).await? {
@@ -267,7 +268,7 @@ where
 
     let required_fee =
         calculate_fee_bump_fee(inner_tx_fee, resource_fee, inner_num_ops, fee_bump_num_ops)?;
-    validated_max_fee_as_u32(max_fee, required_fee)
+    validated_max_fee(max_fee, required_fee)
 }
 
 fn extract_inner_transaction_fee(inner_envelope: &TransactionEnvelope) -> i64 {
@@ -327,17 +328,13 @@ fn ceil_div(value: i64, divisor: i64) -> i64 {
     (value + divisor - 1) / divisor
 }
 
-fn validated_max_fee_as_u32(max_fee: i64, required_fee: i64) -> Result<u32, TransactionError> {
+fn validated_max_fee(max_fee: i64, required_fee: i64) -> Result<i64, TransactionError> {
     if max_fee < required_fee {
         return Err(TransactionError::ValidationError(format!(
             "max_fee ({max_fee}) is insufficient. Required fee-bump fee: {required_fee}"
         )));
     }
-    u32::try_from(max_fee).map_err(|_| {
-        TransactionError::ValidationError(format!(
-            "Fee conversion overflow: max_fee ({max_fee}) exceeds u32::MAX"
-        ))
-    })
+    Ok(max_fee)
 }
 
 // Additional helper methods for transaction preparation
@@ -802,7 +799,38 @@ mod calculate_fee_bump_required_fee_tests {
         let result = calculate_fee_bump_required_fee(&envelope, max_fee, &provider).await;
 
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), max_fee as u32);
+        assert_eq!(result.unwrap(), max_fee);
+    }
+
+    #[tokio::test]
+    async fn test_calculate_fee_bump_accepts_max_fee_above_u32() {
+        // The inner fee is a uint32, so it stays below the resource fee and the
+        // fee bump carries the total.
+        let resource_fee = 8_043_041_075i64;
+        let mut envelope = create_soroban_envelope_with_existing_data(50_000);
+        match &mut envelope {
+            TransactionEnvelope::Tx(ref mut e) => {
+                e.tx.fee = STELLAR_DEFAULT_TRANSACTION_FEE;
+                match &mut e.tx.ext {
+                    stellar_xdr::TransactionExt::V1(data) => data.resource_fee = resource_fee,
+                    _ => panic!("Expected Soroban transaction data"),
+                }
+            }
+            _ => panic!("Expected Tx envelope"),
+        }
+        let provider = MockStellarProviderTrait::new();
+
+        // required = 100 * 2 + resource_fee
+        let required_fee = resource_fee + 200;
+        let result = calculate_fee_bump_required_fee(&envelope, required_fee, &provider).await;
+        assert_eq!(result.unwrap(), required_fee);
+
+        let err = calculate_fee_bump_required_fee(&envelope, required_fee - 1, &provider)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, TransactionError::ValidationError(msg) if msg.contains("insufficient"))
+        );
     }
 
     #[tokio::test]
@@ -840,7 +868,7 @@ mod calculate_fee_bump_required_fee_tests {
         let result = calculate_fee_bump_required_fee(&envelope, max_fee, &provider).await;
 
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 99_344u32);
+        assert_eq!(result.unwrap(), 99_344i64);
     }
 
     #[tokio::test]
@@ -931,7 +959,7 @@ mod calculate_fee_bump_required_fee_tests {
         let result = calculate_fee_bump_required_fee(&envelope, max_fee, &provider).await;
 
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 200_000u32);
+        assert_eq!(result.unwrap(), 200_000i64);
     }
 
     #[tokio::test]
@@ -955,7 +983,7 @@ mod calculate_fee_bump_required_fee_tests {
         let result = calculate_fee_bump_required_fee(&envelope, max_fee, &provider).await;
 
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 110_000u32);
+        assert_eq!(result.unwrap(), 110_000i64);
     }
 
     #[tokio::test]
@@ -979,7 +1007,7 @@ mod calculate_fee_bump_required_fee_tests {
         let result = calculate_fee_bump_required_fee(&envelope, max_fee, &provider).await;
 
         assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 500_000u32);
+        assert_eq!(result.unwrap(), 500_000i64);
     }
 
     #[tokio::test]

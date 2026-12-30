@@ -3017,12 +3017,13 @@ mod tests {
         sequence_number: i64,
         max_fee: i64,
         memo_id: u64,
+        fee: i64,
     ) -> TransactionRepoModel {
         let mut tx = create_test_transaction_with_relayer(id, relayer_id);
         tx.network_type = NetworkType::Stellar;
         tx.network_data = NetworkTransactionData::Stellar(StellarTransactionData {
             source_account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_string(),
-            fee: Some(100),
+            fee: Some(fee),
             sequence_number: Some(sequence_number),
             memo: Some(MemoSpec::Id { value: memo_id }),
             valid_until: None,
@@ -4243,7 +4244,7 @@ mod tests {
     #[ignore = "Requires active Redis instance"]
     async fn test_partial_update_preserves_large_stellar_i64_fields() {
         // End-to-end regression against a real Redis: large i64/u64 fields
-        // (sequence_number, SignedXdr.max_fee, and the memo Id) must survive the
+        // (sequence_number, fee, SignedXdr.max_fee, and the memo Id) must survive the
         // partial_update Lua `cjson` decode->encode round-trip. Before the
         // string-serde fix, cjson re-emitted these as floats (e.g.
         // 643918676885760.0) and the read-back failed with "invalid type:
@@ -4256,8 +4257,9 @@ mod tests {
         let seq = 643918676885760_i64;
         let max_fee = 549755813888_i64;
         let memo_id = 1099511627776_u64;
+        let fee = 643918676885761_i64;
 
-        let tx = create_stellar_test_transaction(&tx_id, &relayer_id, seq, max_fee, memo_id);
+        let tx = create_stellar_test_transaction(&tx_id, &relayer_id, seq, max_fee, memo_id, fee);
         repo.create(tx).await.unwrap();
 
         let update = TransactionUpdateRequest {
@@ -4269,12 +4271,12 @@ mod tests {
         // The Lua script returns the re-encoded JSON; this deserialization is
         // exactly where the float corruption used to blow up.
         let updated = repo.partial_update(tx_id.clone(), update).await.unwrap();
-        assert_large_stellar_fields(&updated, seq, max_fee, memo_id);
+        assert_large_stellar_fields(&updated, seq, max_fee, memo_id, fee);
 
         // Re-read from Redis to confirm what was actually persisted, not just
         // the script's return value.
         let reloaded = repo.get_by_id(tx_id).await.unwrap();
-        assert_large_stellar_fields(&reloaded, seq, max_fee, memo_id);
+        assert_large_stellar_fields(&reloaded, seq, max_fee, memo_id, fee);
     }
 
     fn assert_large_stellar_fields(
@@ -4282,9 +4284,11 @@ mod tests {
         seq: i64,
         max_fee: i64,
         memo_id: u64,
+        fee: i64,
     ) {
         let stellar = tx.network_data.get_stellar_transaction_data().unwrap();
         assert_eq!(stellar.sequence_number, Some(seq));
+        assert_eq!(stellar.fee, Some(fee));
         assert_eq!(stellar.memo, Some(MemoSpec::Id { value: memo_id }));
         match stellar.transaction_input {
             TransactionInput::SignedXdr { max_fee: mf, .. } => assert_eq!(mf, max_fee),
