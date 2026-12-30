@@ -119,6 +119,10 @@ pub enum SolanaProviderError {
     /// Transaction already processed (permanent - duplicate)
     #[error("Transaction already processed: {0}")]
     AlreadyProcessed(String),
+
+    /// The node answered, but it does not know the signature (transient - it may land later)
+    #[error("Transaction signature not found: {0}")]
+    SignatureNotFound(String),
 }
 
 impl SolanaProviderError {
@@ -131,6 +135,7 @@ impl SolanaProviderError {
     /// - `NetworkError`: IO/connection errors, timeouts, network unavailable
     /// - `RpcError`: RPC protocol issues, node lag, sync pending (-32004, -32005, -32014, -32016)
     /// - `BlockhashNotFound`: Can rebuild transaction with fresh blockhash (-32008)
+    /// - `SignatureNotFound`: The transaction may still land
     /// - `SelectorError`: Can retry with different RPC node
     /// - `RequestError`: HTTP errors with retriable status codes (5xx, 408, 425, 429)
     ///
@@ -147,6 +152,7 @@ impl SolanaProviderError {
             SolanaProviderError::NetworkError(_) => true,
             SolanaProviderError::RpcError(_) => true,
             SolanaProviderError::BlockhashNotFound(_) => true,
+            SolanaProviderError::SignatureNotFound(_) => true,
             SolanaProviderError::SelectorError(_) => true,
 
             // RequestError - check status code to determine if retriable
@@ -455,6 +461,22 @@ pub trait SolanaProviderTrait: Send + Sync {
         &self,
         signature: &Signature,
     ) -> Result<SolanaTransactionStatus, SolanaProviderError>;
+
+    /// Like `is_blockhash_valid`, but also returns the slot the responding node evaluated it at.
+    /// The slot lets callers detect a lagging node before resubmitting a transaction.
+    async fn is_blockhash_valid_with_slot(
+        &self,
+        hash: &Hash,
+        commitment: CommitmentConfig,
+    ) -> Result<(bool, u64), SolanaProviderError>;
+
+    /// Returns the on-chain status of each signature (None when a signature is not found) together
+    /// with the slot the responding node answered from, so a "not found" from a node that is
+    /// behind the blockhash check can be treated as inconclusive instead of resubmitting.
+    async fn get_signature_statuses_with_slot(
+        &self,
+        signatures: &[Signature],
+    ) -> Result<(Vec<Option<SolanaTransactionStatus>>, u64), SolanaProviderError>;
 
     /// Send a raw JSON-RPC request to the Solana node
     async fn raw_request_dyn(
@@ -960,13 +982,87 @@ impl SolanaProviderTrait for SolanaProvider {
                     Ok(SolanaTransactionStatus::Processed)
                 }
             }
-            Some(None) => Err(SolanaProviderError::RpcError(
-                "Transaction confirmation status not available".to_string(),
+            Some(None) => Err(SolanaProviderError::SignatureNotFound(
+                signature.to_string(),
             )),
             None => Err(SolanaProviderError::RpcError(
                 "Transaction confirmation status not available".to_string(),
             )),
         }
+    }
+
+    async fn is_blockhash_valid_with_slot(
+        &self,
+        hash: &Hash,
+        commitment: CommitmentConfig,
+    ) -> Result<(bool, u64), SolanaProviderError> {
+        // isBlockhashValid returns { context: { slot }, value: bool }; the standard client drops
+        // the context, so the raw request is used to keep the slot alongside the validity.
+        let response = self
+            .raw_request_dyn(
+                "isBlockhashValid",
+                serde_json::json!([hash.to_string(), commitment]),
+            )
+            .await?;
+
+        let slot = response
+            .get("context")
+            .and_then(|context| context.get("slot"))
+            .and_then(|slot| slot.as_u64())
+            .ok_or_else(|| {
+                SolanaProviderError::RpcError(
+                    "isBlockhashValid response missing context.slot".to_string(),
+                )
+            })?;
+        let is_valid = response
+            .get("value")
+            .and_then(|value| value.as_bool())
+            .ok_or_else(|| {
+                SolanaProviderError::RpcError(
+                    "isBlockhashValid response missing value".to_string(),
+                )
+            })?;
+
+        Ok((is_valid, slot))
+    }
+
+    async fn get_signature_statuses_with_slot(
+        &self,
+        signatures: &[Signature],
+    ) -> Result<(Vec<Option<SolanaTransactionStatus>>, u64), SolanaProviderError> {
+        let signatures_owned = signatures.to_vec();
+        let response = self
+            .retry_rpc_call("get_signature_statuses_with_slot", move |client| {
+                let signatures_for_call = signatures_owned.clone();
+                async move {
+                    client
+                        .get_signature_statuses_with_history(&signatures_for_call)
+                        .await
+                        .map_err(SolanaProviderError::from_rpc_error)
+                }
+            })
+            .await?;
+
+        let slot = response.context.slot;
+        let statuses = response
+            .value
+            .into_iter()
+            .map(|status| {
+                status.map(|v| {
+                    if v.err.is_some() {
+                        SolanaTransactionStatus::Failed
+                    } else if v.satisfies_commitment(CommitmentConfig::finalized()) {
+                        SolanaTransactionStatus::Finalized
+                    } else if v.satisfies_commitment(CommitmentConfig::confirmed()) {
+                        SolanaTransactionStatus::Confirmed
+                    } else {
+                        SolanaTransactionStatus::Processed
+                    }
+                })
+            })
+            .collect();
+
+        Ok((statuses, slot))
     }
 
     /// Send a raw JSON-RPC request to the Solana node

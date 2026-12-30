@@ -6,3 +6,6 @@ pub mod utils;
 pub mod validation;
 
 pub use validation::*;
+
+#[cfg(test)]
+mod double_send_tests;

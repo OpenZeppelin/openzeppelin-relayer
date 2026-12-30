@@ -9,7 +9,6 @@ use crate::constants::{
     SOLANA_PENDING_TIMEOUT_MINUTES, SOLANA_SENT_TIMEOUT_MINUTES,
 };
 use crate::models::{NetworkTransactionData, SolanaTransactionData};
-use crate::services::provider::SolanaProviderError;
 use chrono::{DateTime, Duration, Utc};
 use solana_commitment_config::CommitmentConfig;
 use solana_sdk::{signature::Signature, transaction::Transaction as SolanaTransaction};
@@ -320,7 +319,10 @@ where
     ///
     /// Falls back to created_at for Pending transactions where sent_at is not yet set.
     /// Returns None if both timestamps are missing or invalid.
-    fn get_time_since_sent_or_created_at(&self, tx: &TransactionRepoModel) -> Option<Duration> {
+    pub(super) fn get_time_since_sent_or_created_at(
+        &self,
+        tx: &TransactionRepoModel,
+    ) -> Option<Duration> {
         // Try sent_at first, fallback to created_at for Pending transactions
         let timestamp = tx.sent_at.as_ref().or(Some(&tx.created_at))?;
         match DateTime::parse_from_rfc3339(timestamp) {
@@ -337,22 +339,47 @@ where
     /// This prevents double-execution by verifying that none of the previous
     /// submission attempts are already processed before resubmitting with a new blockhash.
     ///
+    /// The current signature is checked too, because `hashes` only gets the signature
+    /// of the first submission after the node accepted it.
+    ///
     /// Returns:
     /// - `Ok(Some((signature, status)))` if a signature was found on-chain
-    /// - `Ok(None)` if no signature was found on-chain
+    /// - `Ok(None)` if the node knows none of the signatures
+    /// - `Err` if a lookup failed, so it is unknown whether a signature is on-chain
     ///
     /// Critical for handling race conditions where:
     /// - Transaction was sent but DB update failed
     /// - Transaction is in mempool when resubmit logic runs
     /// - RPC indexing lag causes signature lookup to fail temporarily
-    async fn check_any_signature_on_chain(
+    ///
+    /// Returns the first previous signature found on-chain together with the slot the responding
+    /// node answered from. The slot lets callers detect a lagging node: a "not found" from a node
+    /// behind the blockhash check must not be trusted. All signatures are looked up in one request
+    /// so the returned slot is a single, authoritative value for the whole lookup.
+    pub(super) async fn check_any_signature_on_chain(
         &self,
         tx: &TransactionRepoModel,
-    ) -> Result<Option<(String, SolanaTransactionStatus)>, TransactionError> {
-        // Check all previous signatures stored in hashes
-        for (idx, sig_str) in tx.hashes.iter().enumerate() {
-            let signature = match Signature::from_str(sig_str) {
-                Ok(sig) => sig,
+    ) -> Result<(Option<(String, SolanaTransactionStatus)>, u64), TransactionError> {
+        let current_signature = tx.network_data.get_solana_transaction_data()?.signature;
+
+        // Ordered signature strings to check: recorded hashes first, then the current signature if
+        // it is not already among them.
+        let mut signature_strs: Vec<String> = tx.hashes.clone();
+        if let Some(current) = current_signature {
+            if !signature_strs.contains(&current) {
+                signature_strs.push(current);
+            }
+        }
+
+        // Parse to Signature, keeping the parsed values aligned with their string form.
+        let mut signatures: Vec<Signature> = Vec::with_capacity(signature_strs.len());
+        let mut parsed_strs: Vec<String> = Vec::with_capacity(signature_strs.len());
+        for sig_str in &signature_strs {
+            match Signature::from_str(sig_str) {
+                Ok(signature) => {
+                    signatures.push(signature);
+                    parsed_strs.push(sig_str.clone());
+                }
                 Err(e) => {
                     warn!(
                         tx_id = %tx.id,
@@ -360,66 +387,53 @@ where
                         error = %e,
                         "invalid signature format in hashes, skipping"
                     );
-                    continue;
-                }
-            };
-
-            match self.provider().get_transaction_status(&signature).await {
-                Ok(solana_status) => {
-                    // Found on-chain! This signature was processed
-                    info!(
-                        tx_id = %tx.id,
-                        signature = %sig_str,
-                        signature_idx = idx,
-                        on_chain_status = ?solana_status,
-                        "found transaction on-chain with previous signature"
-                    );
-                    return Ok(Some((sig_str.clone(), solana_status)));
-                }
-                Err(e) => {
-                    // Signature not found or RPC error - continue checking others
-                    debug!(
-                        tx_id = %tx.id,
-                        signature = %sig_str,
-                        signature_idx = idx,
-                        error = %e,
-                        "signature not found on-chain or RPC error"
-                    );
-                    continue;
                 }
             }
         }
 
-        // No signatures found on-chain
-        Ok(None)
+        // One batched lookup returns the status of each signature plus the node's slot.
+        let (statuses, slot) = self
+            .provider()
+            .get_signature_statuses_with_slot(&signatures)
+            .await
+            .map_err(TransactionError::UnderlyingSolanaProvider)?;
+
+        for (idx, status) in statuses.into_iter().enumerate() {
+            if let Some(solana_status) = status {
+                let sig_str = parsed_strs[idx].clone();
+                info!(
+                    tx_id = %tx.id,
+                    signature = %sig_str,
+                    signature_idx = idx,
+                    on_chain_status = ?solana_status,
+                    lookup_slot = slot,
+                    "found transaction on-chain with previous signature"
+                );
+                return Ok((Some((sig_str, solana_status)), slot));
+            }
+        }
+
+        Ok((None, slot))
     }
 
-    /// Check if the blockhash in the transaction is still valid
+    /// Check if the blockhash in the transaction is still valid.
     ///
-    /// Queries the chain to see if the blockhash is still recognized
-    async fn is_blockhash_valid(
+    /// Returns validity together with the slot the responding node evaluated it at, so callers can
+    /// compare it against the signature-lookup slot and ignore a stale "not found".
+    pub(super) async fn is_blockhash_valid(
         &self,
         transaction: &SolanaTransaction,
         tx_id: &str,
-    ) -> Result<bool, TransactionError> {
+    ) -> Result<(bool, u64), TransactionError> {
         let blockhash = transaction.message.recent_blockhash;
 
         match self
             .provider()
-            .is_blockhash_valid(&blockhash, CommitmentConfig::confirmed())
+            .is_blockhash_valid_with_slot(&blockhash, CommitmentConfig::confirmed())
             .await
         {
-            Ok(is_valid) => Ok(is_valid),
+            Ok((is_valid, slot)) => Ok((is_valid, slot)),
             Err(e) => {
-                // Check if blockhash not found
-                if matches!(e, SolanaProviderError::BlockhashNotFound(_)) {
-                    info!(
-                        tx_id = %tx_id,
-                        "blockhash not found on chain, treating as expired"
-                    );
-                    return Ok(false);
-                }
-
                 // Propagate the error so the job system can retry the status check later
                 warn!(
                     tx_id = %tx_id,
@@ -445,10 +459,8 @@ where
             ..Default::default()
         };
 
-        self.transaction_repository()
-            .partial_update(tx.id.clone(), update_request)
+        self.write_final_state_if_version(&tx, update_request, "mark Expired")
             .await
-            .map_err(|e| TransactionError::UnexpectedError(e.to_string()))
     }
 
     /// Mark transaction as failed with appropriate reason
@@ -466,10 +478,8 @@ where
         };
 
         let updated_tx = self
-            .transaction_repository()
-            .partial_update(tx.id.clone(), update_request)
-            .await
-            .map_err(|e| TransactionError::UnexpectedError(e.to_string()))?;
+            .write_final_state_if_version(&tx, update_request, "mark Failed")
+            .await?;
 
         // Send notification (best effort)
         if let Err(e) = self.send_transaction_update_notification(&updated_tx).await {
@@ -488,7 +498,7 @@ where
     /// This checks both:
     /// 1. User-provided valid_until (if present)
     /// 2. Default valid_until based on created_at + DEFAULT_TX_VALID_TIMESPAN
-    fn is_valid_until_expired(&self, tx: &TransactionRepoModel) -> bool {
+    pub(super) fn is_valid_until_expired(&self, tx: &TransactionRepoModel) -> bool {
         // Check user-provided valid_until first
         if let Some(valid_until_str) = &tx.valid_until {
             if let Ok(valid_until) = DateTime::parse_from_rfc3339(valid_until_str) {
@@ -530,23 +540,124 @@ where
     ///
     /// This method performs the following steps:
     /// 1. Checks if the transaction's `valid_until` timestamp has expired.
-    /// 2. Verifies if the transaction has exceeded status-based timeouts or attempt limits.
-    /// 3. Ensures enough time has passed since `sent_at` or `created_at` for resubmission checks.
+    /// 2. Ensures enough time has passed since `sent_at` or `created_at` for resubmission checks.
+    /// 3. Checks if the blockhash is expired, so that the last attempt can't land anymore.
     /// 4. Checks if any previous signatures are already on-chain to prevent double-execution.
-    /// 5. Validates the blockhash and schedules a resubmit job if expired and resubmitable.
-    /// 6. Marks the transaction as expired or failed if resubmission is not possible.
+    /// 5. Verifies if the transaction has exceeded status-based timeouts or attempt limits.
+    /// 6. Schedules a resubmit job if the transaction is resubmitable.
+    /// 7. Marks the transaction as expired or failed if resubmission is not possible.
     ///
     /// Returns the updated transaction or an error if the operation fails.
     async fn handle_resubmit_or_expiration(
         &self,
         tx: TransactionRepoModel,
     ) -> Result<TransactionRepoModel, TransactionError> {
-        // Step 1: Check if valid_until has expired
-        if self.is_valid_until_expired(&tx) {
+        // Step 1: Note whether the user deadline has passed, but do not mark Expired yet.
+        // A transaction can pass valid_until after it has already landed, so the signature
+        // lookup below must run first; Expired is only written further down once the blockhash
+        // has expired and no signature was found.
+        let valid_until_expired = self.is_valid_until_expired(&tx);
+
+        // Step 2: Check if enough time has passed for blockhash check
+        let time_since_sent = match self.get_time_since_sent_or_created_at(&tx) {
+            Some(duration) => duration,
+            None => {
+                debug!(tx_id = %tx.id, "both sent_at and created_at are missing or invalid, skipping resubmit check");
+                return Ok(tx);
+            }
+        };
+
+        if time_since_sent.num_seconds() < SOLANA_MIN_AGE_FOR_RESUBMIT_CHECK_SECONDS {
+            debug!(
+                tx_id = %tx.id,
+                time_since_sent_secs = time_since_sent.num_seconds(),
+                min_age = SOLANA_MIN_AGE_FOR_RESUBMIT_CHECK_SECONDS,
+                "transaction too young for blockhash expiration check"
+            );
+            return Ok(tx);
+        }
+
+        // Step 3: Decode transaction to extract blockhash
+        let transaction = decode_solana_transaction(&tx)?;
+
+        // Step 4: Check if blockhash is expired.
+        // Done before the signature lookup so an expired attempt can't land unnoticed in between.
+        // The result is kept rather than propagated here: a failed blockhash RPC call must not
+        // hide a transaction that has already landed, so the error is only surfaced below if the
+        // signature lookup finds nothing.
+        let blockhash_valid_result = self.is_blockhash_valid(&transaction, &tx.id).await;
+
+        // Step 5: Check if any previous signature is already on-chain
+        // This prevents double-execution if:
+        // - Transaction was sent but DB update failed
+        // - Transaction is still in mempool/processing
+        // - RPC had temporary indexing lag
+        // - Jobs timeouts causing double-execution
+        let (found_signature, signature_lookup_slot) =
+            self.check_any_signature_on_chain(&tx).await?;
+        if let Some((found_signature, solana_status)) = found_signature {
+            info!(
+                tx_id = %tx.id,
+                signature = %found_signature,
+                on_chain_status = ?solana_status,
+                "transaction found on-chain with previous signature, updating to final state"
+            );
+
+            // Map Solana on-chain status to repository status
+            let new_status = map_solana_status_to_transaction_status(solana_status);
+
+            // Update transaction with correct signature and status
+            let solana_data = tx.network_data.get_solana_transaction_data()?;
+            let updated_solana_data = SolanaTransactionData {
+                signature: Some(found_signature),
+                ..solana_data
+            };
+            let updated_network_data = NetworkTransactionData::Solana(updated_solana_data);
+
+            // Update status, signature, and send notification using shared method
+            return self
+                .update_transaction_status_and_send_notification(
+                    tx,
+                    new_status,
+                    Some(updated_network_data),
+                )
+                .await;
+        }
+
+        // No signature was found, so a blockhash RPC error is now meaningful: surface it here
+        // so the job retries instead of silently expiring or resubmitting the transaction.
+        let (blockhash_valid, blockhash_check_slot) = blockhash_valid_result?;
+
+        // A lagging RPC node can answer the signature lookup from an older slot than the blockhash
+        // check, reporting a transaction that already landed as not found. If the lookup slot is
+        // behind the blockhash-check slot, the "not found" is inconclusive: wait and re-check
+        // rather than resubmitting or expiring into a possible double-execution.
+        if signature_lookup_slot < blockhash_check_slot {
+            info!(
+                tx_id = %tx.id,
+                signature_lookup_slot,
+                blockhash_check_slot,
+                "signature lookup node is behind the blockhash check, deferring resubmission/expiration"
+            );
+            return Ok(tx);
+        }
+
+        if blockhash_valid {
+            debug!(
+                tx_id = %tx.id,
+                "blockhash still valid, no action needed"
+            );
+            return Ok(tx);
+        }
+
+        // The blockhash has expired and no signature was found, so the transaction can no longer
+        // land. Only now is it safe to honor an expired user deadline without risking a mark of
+        // Expired on a transaction that still could, or already did, land.
+        if valid_until_expired {
             info!(
                 tx_id = %tx.id,
                 valid_until = ?tx.valid_until,
-                "transaction valid_until has expired"
+                "valid_until has expired and transaction did not land, marking expired"
             );
             return self
                 .mark_as_expired(
@@ -556,7 +667,8 @@ where
                 .await;
         }
 
-        // Step 2: Check if transaction has exceeded timeout or attempt limit
+        // Step 6: Check if transaction has exceeded timeout or attempt limit
+        // After the checks above, so that an attempt that landed or can still land is not failed
         if tx.status == TransactionStatus::Submitted {
             // For Submitted status, use attempt-based limiting instead of timeout
             if too_many_solana_attempts(&tx) {
@@ -598,76 +710,6 @@ where
                     ),
                 )
                 .await;
-        }
-
-        // Step 3: Check if enough time has passed for blockhash check
-        let time_since_sent = match self.get_time_since_sent_or_created_at(&tx) {
-            Some(duration) => duration,
-            None => {
-                debug!(tx_id = %tx.id, "both sent_at and created_at are missing or invalid, skipping resubmit check");
-                return Ok(tx);
-            }
-        };
-
-        if time_since_sent.num_seconds() < SOLANA_MIN_AGE_FOR_RESUBMIT_CHECK_SECONDS {
-            debug!(
-                tx_id = %tx.id,
-                time_since_sent_secs = time_since_sent.num_seconds(),
-                min_age = SOLANA_MIN_AGE_FOR_RESUBMIT_CHECK_SECONDS,
-                "transaction too young for blockhash expiration check"
-            );
-            return Ok(tx);
-        }
-
-        // Step 4: Check if any previous signature is already on-chain
-        // This prevents double-execution if:
-        // - Transaction was sent but DB update failed
-        // - Transaction is still in mempool/processing
-        // - RPC had temporary indexing lag
-        // - Jobs timeouts causing double-execution
-        if let Some((found_signature, solana_status)) =
-            self.check_any_signature_on_chain(&tx).await?
-        {
-            info!(
-                tx_id = %tx.id,
-                signature = %found_signature,
-                on_chain_status = ?solana_status,
-                "transaction found on-chain with previous signature, updating to final state"
-            );
-
-            // Map Solana on-chain status to repository status
-            let new_status = map_solana_status_to_transaction_status(solana_status);
-
-            // Update transaction with correct signature and status
-            let solana_data = tx.network_data.get_solana_transaction_data()?;
-            let updated_solana_data = SolanaTransactionData {
-                signature: Some(found_signature),
-                ..solana_data
-            };
-            let updated_network_data = NetworkTransactionData::Solana(updated_solana_data);
-
-            // Update status, signature, and send notification using shared method
-            return self
-                .update_transaction_status_and_send_notification(
-                    tx,
-                    new_status,
-                    Some(updated_network_data),
-                )
-                .await;
-        }
-
-        // Step 5: Decode transaction to extract blockhash
-        let transaction = decode_solana_transaction(&tx)?;
-
-        // Step 6: Check if blockhash is expired
-        let blockhash_valid = self.is_blockhash_valid(&transaction, &tx.id).await?;
-
-        if blockhash_valid {
-            debug!(
-                tx_id = %tx.id,
-                "blockhash still valid, no action needed"
-            );
-            return Ok(tx);
         }
 
         info!(
@@ -722,7 +764,7 @@ mod tests {
     use super::*;
     use crate::{
         jobs::{JobProducerError, MockJobProducerTrait, TransactionCommand},
-        models::{NetworkTransactionData, SolanaTransactionData},
+        models::{NetworkTransactionData, RepositoryError, SolanaTransactionData},
         repositories::{MockRelayerRepository, MockTransactionRepository},
         services::{
             provider::{MockSolanaProviderTrait, SolanaProviderError},
@@ -1129,12 +1171,12 @@ mod tests {
 
         // Should mark as expired
         tx_repo
-            .expect_partial_update()
-            .withf(move |tx_id_param, update_req| {
+            .expect_partial_update_if_version()
+            .withf(move |tx_id_param, _version, update_req| {
                 tx_id_param == &tx_id && update_req.status == Some(TransactionStatus::Expired)
             })
             .times(1)
-            .returning(move |_, _| {
+            .returning(move |_, _, _| {
                 let mut expired_tx = create_tx_with_signature(TransactionStatus::Expired, None);
                 expired_tx.status = TransactionStatus::Expired;
                 Ok(expired_tx)
@@ -1243,32 +1285,49 @@ mod tests {
         let signature_str =
             "4XFPmbPT4TRchFWNmQD2N8BhjxJQKqYdXWQG7kJJtxCBZ8Y9WtNDoPAwQaHFYnVynCjMVyF9TCMrpPFkEpG7LpZr";
         let mut tx = create_tx_with_signature(TransactionStatus::Submitted, Some(signature_str));
-        tx.hashes = vec!["sig".to_string(); MAXIMUM_SOLANA_TX_ATTEMPTS + 1];
-        tx.sent_at = Some(Utc::now().to_rfc3339()); // Ensure sent_at is set
+        tx.hashes = vec![signature_str.to_string(); MAXIMUM_SOLANA_TX_ATTEMPTS];
+        tx.sent_at = Some(
+            (Utc::now() - Duration::seconds(SOLANA_MIN_AGE_FOR_RESUBMIT_CHECK_SECONDS + 10))
+                .to_rfc3339(),
+        );
+        let payer = Pubkey::new_unique();
+        let instruction = system_instruction::transfer(&payer, &Pubkey::new_unique(), 1000);
+        let transaction = SolanaTransaction::new_with_payer(&[instruction], Some(&payer));
+        tx.network_data = NetworkTransactionData::Solana(SolanaTransactionData {
+            transaction: Some(base64_encode(&bincode::serialize(&transaction)?)),
+            instructions: None,
+            signature: Some(signature_str.to_string()),
+        });
 
         let tx_id = tx.id.clone();
 
-        // Mock provider call - return error to skip status update, go straight to resubmit check
+        // The last attempt did not land and can't land anymore. The initial status check uses the
+        // single-signature lookup; the resubmit decision uses the batched one.
         provider
             .expect_get_transaction_status()
-            .with(eq(Signature::from_str(signature_str)?))
-            .times(1)
-            .returning(|_| {
-                Box::pin(async {
-                    Err(crate::services::provider::SolanaProviderError::RpcError(
-                        "test error".to_string(),
-                    ))
-                })
+            .returning(|signature| {
+                let signature = signature.to_string();
+                Box::pin(async { Err(SolanaProviderError::SignatureNotFound(signature)) })
             });
+        provider
+            .expect_get_signature_statuses_with_slot()
+            .returning(|signatures| {
+                let count = signatures.len();
+                Box::pin(async move { Ok((vec![None::<SolanaTransactionStatus>; count], 100)) })
+            });
+        provider
+            .expect_is_blockhash_valid_with_slot()
+            .times(1)
+            .returning(|_, _| Box::pin(async { Ok((false, 100)) }));
 
-        // Should mark as failed due to too many attempts (happens after status check)
+        // Should mark as failed due to too many attempts
         tx_repo
-            .expect_partial_update()
-            .withf(move |tx_id_param, update_req| {
+            .expect_partial_update_if_version()
+            .withf(move |tx_id_param, _version, update_req| {
                 tx_id_param == &tx_id && update_req.status == Some(TransactionStatus::Failed)
             })
             .times(1)
-            .returning(move |_, _| {
+            .returning(move |_, _, _| {
                 let mut failed_tx = create_tx_with_signature(TransactionStatus::Failed, None);
                 failed_tx.status = TransactionStatus::Failed;
                 Ok(failed_tx)
@@ -1376,12 +1435,12 @@ mod tests {
 
         // Should mark as failed due to timeout
         tx_repo
-            .expect_partial_update()
-            .withf(move |tx_id_param, update_req| {
+            .expect_partial_update_if_version()
+            .withf(move |tx_id_param, _version, update_req| {
                 tx_id_param == &tx_id && update_req.status == Some(TransactionStatus::Failed)
             })
             .times(1)
-            .returning(move |_, _| {
+            .returning(move |_, _, _| {
                 let mut failed_tx = create_tx_with_signature(TransactionStatus::Failed, None);
                 failed_tx.status = TransactionStatus::Failed;
                 Ok(failed_tx)
@@ -1435,15 +1494,24 @@ mod tests {
 
         let tx_id = tx.id.clone();
 
+        // The current signature did not land
+        provider
+            .expect_get_signature_statuses_with_slot()
+            .times(1)
+            .returning(|signatures| {
+                let count = signatures.len();
+                Box::pin(async move { Ok((vec![None::<SolanaTransactionStatus>; count], 100)) })
+            });
+
         // Mock provider calls
         provider
-            .expect_is_blockhash_valid()
+            .expect_is_blockhash_valid_with_slot()
             .with(
                 eq(Hash::from_str("11111111111111111111111111111112")?),
                 eq(CommitmentConfig::confirmed()),
             )
             .times(1)
-            .returning(|_, _| Box::pin(async { Ok(false) })); // Blockhash expired
+            .returning(|_, _| Box::pin(async { Ok((false, 100)) })); // Blockhash expired
 
         // Expect resubmit job to be produced
         job_producer
@@ -1508,24 +1576,33 @@ mod tests {
 
         let tx_id = tx.id.clone();
 
+        // The current signature did not land
+        provider
+            .expect_get_signature_statuses_with_slot()
+            .times(1)
+            .returning(|signatures| {
+                let count = signatures.len();
+                Box::pin(async move { Ok((vec![None::<SolanaTransactionStatus>; count], 100)) })
+            });
+
         // Mock provider calls
         provider
-            .expect_is_blockhash_valid()
+            .expect_is_blockhash_valid_with_slot()
             .with(
                 eq(Hash::from_str("11111111111111111111111111111112")?),
                 eq(CommitmentConfig::confirmed()),
             )
             .times(1)
-            .returning(|_, _| Box::pin(async { Ok(false) })); // Blockhash expired
+            .returning(|_, _| Box::pin(async { Ok((false, 100)) })); // Blockhash expired
 
         // Should mark as expired
         tx_repo
-            .expect_partial_update()
-            .withf(move |tx_id_param, update_req| {
+            .expect_partial_update_if_version()
+            .withf(move |tx_id_param, _version, update_req| {
                 tx_id_param == &tx_id && update_req.status == Some(TransactionStatus::Expired)
             })
             .times(1)
-            .returning(move |_, _| {
+            .returning(move |_, _, _| {
                 let mut expired_tx = create_tx_with_signature(TransactionStatus::Expired, None);
                 expired_tx.status = TransactionStatus::Expired;
                 Ok(expired_tx)
@@ -1548,6 +1625,248 @@ mod tests {
         Ok(())
     }
 
+    // Builds a Submitted transaction carrying a real, decodable Solana transaction (so the
+    // blockhash can be extracted) plus a previous signature, aged past the resubmit check.
+    fn create_resubmit_candidate(signature_str: &str) -> Result<TransactionRepoModel> {
+        let payer = Pubkey::new_unique();
+        let instruction = system_instruction::transfer(&payer, &Pubkey::new_unique(), 1000);
+        let mut transaction = SolanaTransaction::new_with_payer(&[instruction], Some(&payer));
+        transaction.message.recent_blockhash = Hash::from_str("11111111111111111111111111111112")?;
+        let transaction_b64 = base64_encode(&bincode::serialize(&transaction)?);
+
+        let mut tx = create_tx_with_signature(TransactionStatus::Submitted, Some(signature_str));
+        tx.sent_at = Some(
+            (Utc::now() - Duration::seconds(SOLANA_MIN_AGE_FOR_RESUBMIT_CHECK_SECONDS + 10))
+                .to_rfc3339(),
+        );
+        tx.network_data = NetworkTransactionData::Solana(SolanaTransactionData {
+            transaction: Some(transaction_b64),
+            instructions: None,
+            signature: Some(signature_str.to_string()),
+        });
+        Ok(tx)
+    }
+
+    // Fix: valid_until must not expire a transaction that already landed. Even with the deadline
+    // passed and the blockhash expired, a signature found on-chain takes the transaction to its
+    // final on-chain state instead of Expired.
+    #[tokio::test]
+    async fn test_valid_until_expired_but_signature_landed_is_not_marked_expired() -> Result<()> {
+        let mut provider = MockSolanaProviderTrait::new();
+        let relayer_repo = Arc::new(MockRelayerRepository::new());
+        let mut tx_repo = MockTransactionRepository::new();
+        let job_producer = MockJobProducerTrait::new();
+
+        let signature_str =
+            "4XFPmbPT4TRchFWNmQD2N8BhjxJQKqYdXWQG7kJJtxCBZ8Y9WtNDoPAwQaHFYnVynCjMVyF9TCMrpPFkEpG7LpZr";
+        let mut tx = create_resubmit_candidate(signature_str)?;
+        // Deadline already passed.
+        tx.valid_until = Some((Utc::now() - Duration::minutes(5)).to_rfc3339());
+
+        // Blockhash reported expired ...
+        provider
+            .expect_is_blockhash_valid_with_slot()
+            .returning(|_, _| Box::pin(async { Ok((false, 100)) }));
+        // ... but the previous signature has landed on-chain.
+        provider
+            .expect_get_signature_statuses_with_slot()
+            .times(1)
+            .returning(|_| {
+                Box::pin(async { Ok((vec![Some(SolanaTransactionStatus::Processed)], 100)) })
+            });
+
+        // The on-chain status (Processed -> Mined) must be written, never Expired.
+        tx_repo
+            .expect_partial_update()
+            .withf(|_, update| update.status == Some(TransactionStatus::Mined))
+            .times(1)
+            .returning(|_, _| Ok(create_tx_with_signature(TransactionStatus::Mined, None)));
+
+        let handler = SolanaRelayerTransaction::new(
+            create_mock_solana_relayer("test-relayer".to_string(), false),
+            relayer_repo,
+            Arc::new(provider),
+            Arc::new(tx_repo),
+            Arc::new(job_producer),
+            Arc::new(MockSolanaSignTrait::new()),
+        )?;
+
+        let result = handler.handle_resubmit_or_expiration(tx).await;
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap().status, TransactionStatus::Mined);
+        Ok(())
+    }
+
+    // Fix: a failed blockhash check must not hide a transaction that already landed. The
+    // signature lookup still runs and the on-chain status is recorded.
+    #[tokio::test]
+    async fn test_blockhash_check_error_does_not_hide_landed_signature() -> Result<()> {
+        let mut provider = MockSolanaProviderTrait::new();
+        let relayer_repo = Arc::new(MockRelayerRepository::new());
+        let mut tx_repo = MockTransactionRepository::new();
+        let job_producer = MockJobProducerTrait::new();
+
+        let signature_str =
+            "4XFPmbPT4TRchFWNmQD2N8BhjxJQKqYdXWQG7kJJtxCBZ8Y9WtNDoPAwQaHFYnVynCjMVyF9TCMrpPFkEpG7LpZr";
+        let tx = create_resubmit_candidate(signature_str)?;
+
+        // Blockhash check fails with a transient RPC error ...
+        provider
+            .expect_is_blockhash_valid_with_slot()
+            .returning(|_, _| Box::pin(async { Err(SolanaProviderError::RpcError("node down".to_string())) }));
+        // ... but the signature has landed on-chain.
+        provider
+            .expect_get_signature_statuses_with_slot()
+            .times(1)
+            .returning(|_| {
+                Box::pin(async { Ok((vec![Some(SolanaTransactionStatus::Processed)], 100)) })
+            });
+
+        tx_repo
+            .expect_partial_update()
+            .withf(|_, update| update.status == Some(TransactionStatus::Mined))
+            .times(1)
+            .returning(|_, _| Ok(create_tx_with_signature(TransactionStatus::Mined, None)));
+
+        let handler = SolanaRelayerTransaction::new(
+            create_mock_solana_relayer("test-relayer".to_string(), false),
+            relayer_repo,
+            Arc::new(provider),
+            Arc::new(tx_repo),
+            Arc::new(job_producer),
+            Arc::new(MockSolanaSignTrait::new()),
+        )?;
+
+        let result = handler.handle_resubmit_or_expiration(tx).await;
+        assert!(result.is_ok());
+        assert_eq!(result.unwrap().status, TransactionStatus::Mined);
+        Ok(())
+    }
+
+    // Fix: when no signature is found, a blockhash RPC error must surface so the job retries,
+    // instead of silently resubmitting or expiring the transaction.
+    #[tokio::test]
+    async fn test_blockhash_check_error_propagates_when_no_signature_found() -> Result<()> {
+        let mut provider = MockSolanaProviderTrait::new();
+        let relayer_repo = Arc::new(MockRelayerRepository::new());
+        let tx_repo = MockTransactionRepository::new();
+        let job_producer = MockJobProducerTrait::new();
+
+        let signature_str =
+            "4XFPmbPT4TRchFWNmQD2N8BhjxJQKqYdXWQG7kJJtxCBZ8Y9WtNDoPAwQaHFYnVynCjMVyF9TCMrpPFkEpG7LpZr";
+        let tx = create_resubmit_candidate(signature_str)?;
+
+        provider
+            .expect_is_blockhash_valid_with_slot()
+            .returning(|_, _| Box::pin(async { Err(SolanaProviderError::RpcError("node down".to_string())) }));
+        // Signature not found anywhere.
+        provider
+            .expect_get_signature_statuses_with_slot()
+            .times(1)
+            .returning(|signatures| {
+                let count = signatures.len();
+                Box::pin(async move { Ok((vec![None::<SolanaTransactionStatus>; count], 100)) })
+            });
+
+        let handler = SolanaRelayerTransaction::new(
+            create_mock_solana_relayer("test-relayer".to_string(), false),
+            relayer_repo,
+            Arc::new(provider),
+            Arc::new(tx_repo),
+            Arc::new(job_producer),
+            Arc::new(MockSolanaSignTrait::new()),
+        )?;
+
+        // No mark should be written; the blockhash error must propagate for retry.
+        let result = handler.handle_resubmit_or_expiration(tx).await;
+        assert!(result.is_err());
+        Ok(())
+    }
+
+    // Fix: if the signature lookup is answered from a slot behind the blockhash check, a landed
+    // transaction can be reported as not found. The "not found" is inconclusive, so the handler
+    // defers rather than resubmitting or expiring into a possible double-execution.
+    #[tokio::test]
+    async fn test_lagging_signature_lookup_defers_resubmission() -> Result<()> {
+        let mut provider = MockSolanaProviderTrait::new();
+        let relayer_repo = Arc::new(MockRelayerRepository::new());
+        let tx_repo = MockTransactionRepository::new(); // no write must happen
+        let job_producer = MockJobProducerTrait::new(); // no resubmit job must be produced
+
+        let signature_str =
+            "4XFPmbPT4TRchFWNmQD2N8BhjxJQKqYdXWQG7kJJtxCBZ8Y9WtNDoPAwQaHFYnVynCjMVyF9TCMrpPFkEpG7LpZr";
+        let tx = create_resubmit_candidate(signature_str)?;
+
+        // Blockhash checked at slot 200 and reported expired ...
+        provider
+            .expect_is_blockhash_valid_with_slot()
+            .returning(|_, _| Box::pin(async { Ok((false, 200)) }));
+        // ... but the signature lookup was answered from an older slot (100) and found nothing.
+        provider
+            .expect_get_signature_statuses_with_slot()
+            .times(1)
+            .returning(|signatures| {
+                let count = signatures.len();
+                Box::pin(async move { Ok((vec![None::<SolanaTransactionStatus>; count], 100)) })
+            });
+
+        let handler = SolanaRelayerTransaction::new(
+            create_mock_solana_relayer("test-relayer".to_string(), false),
+            relayer_repo,
+            Arc::new(provider),
+            Arc::new(tx_repo),
+            Arc::new(job_producer),
+            Arc::new(MockSolanaSignTrait::new()),
+        )?;
+
+        let result = handler.handle_resubmit_or_expiration(tx).await;
+        assert!(result.is_ok());
+        // Deferred: nothing resubmitted or expired.
+        assert_eq!(result.unwrap().status, TransactionStatus::Submitted);
+        Ok(())
+    }
+
+    // Fix: a final-state write (Failed/Expired) guarded by the record version must not overwrite
+    // a transaction another writer already advanced. On a version conflict, the current record is
+    // returned unchanged.
+    #[tokio::test]
+    async fn test_mark_as_failed_skips_on_version_conflict() -> Result<()> {
+        let provider = MockSolanaProviderTrait::new();
+        let relayer_repo = Arc::new(MockRelayerRepository::new());
+        let mut tx_repo = MockTransactionRepository::new();
+        let job_producer = MockJobProducerTrait::new();
+
+        let tx = create_tx_with_signature(TransactionStatus::Submitted, Some("test-sig"));
+        let tx_id = tx.id.clone();
+
+        // The guarded write loses the race ...
+        tx_repo
+            .expect_partial_update_if_version()
+            .times(1)
+            .returning(|id, _, _| Err(RepositoryError::ConcurrentUpdateConflict(id)));
+        // ... so the current (already-advanced) record is read back and returned.
+        tx_repo
+            .expect_get_by_id()
+            .with(eq(tx_id.clone()))
+            .times(1)
+            .returning(|_| Ok(create_tx_with_signature(TransactionStatus::Confirmed, Some("test-sig"))));
+
+        let handler = SolanaRelayerTransaction::new(
+            create_mock_solana_relayer("test-relayer".to_string(), false),
+            relayer_repo,
+            Arc::new(provider),
+            Arc::new(tx_repo),
+            Arc::new(job_producer),
+            Arc::new(MockSolanaSignTrait::new()),
+        )?;
+
+        let result = handler.mark_as_failed(tx, "monitoring failed".to_string()).await;
+        assert!(result.is_ok());
+        // Not overwritten with Failed.
+        assert_eq!(result.unwrap().status, TransactionStatus::Confirmed);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_check_any_signature_on_chain_found() -> Result<()> {
         let mut provider = MockSolanaProviderTrait::new();
@@ -1561,20 +1880,15 @@ mod tests {
         let mut tx = create_tx_with_signature(TransactionStatus::Submitted, Some(signature1));
         tx.hashes = vec![signature1.to_string(), signature2.to_string()];
 
-        // Mock provider to return error for first signature, success for second
+        // First signature not found, second found on-chain. One batched lookup answers both.
         provider
-            .expect_get_transaction_status()
-            .with(eq(Signature::from_str(signature1)?))
+            .expect_get_signature_statuses_with_slot()
             .times(1)
             .returning(|_| {
-                Box::pin(async { Err(SolanaProviderError::RpcError("not found".to_string())) })
+                Box::pin(async {
+                    Ok((vec![None, Some(SolanaTransactionStatus::Processed)], 100))
+                })
             });
-
-        provider
-            .expect_get_transaction_status()
-            .with(eq(Signature::from_str(signature2)?))
-            .times(1)
-            .returning(|_| Box::pin(async { Ok(SolanaTransactionStatus::Processed) }));
 
         let handler = SolanaRelayerTransaction::new(
             create_mock_solana_relayer("test-relayer".to_string(), false),
@@ -1588,7 +1902,7 @@ mod tests {
         let result = handler.check_any_signature_on_chain(&tx).await;
 
         assert!(result.is_ok());
-        let found = result.unwrap();
+        let (found, _slot) = result.unwrap();
         assert!(found.is_some());
         let (found_sig, status) = found.unwrap();
         assert_eq!(found_sig, signature2);
@@ -1609,22 +1923,11 @@ mod tests {
         let mut tx = create_tx_with_signature(TransactionStatus::Submitted, Some(signature1));
         tx.hashes = vec![signature1.to_string(), signature2.to_string()];
 
-        // Mock provider to return error for both signatures
+        // Neither signature is found on-chain.
         provider
-            .expect_get_transaction_status()
-            .with(eq(Signature::from_str(signature1)?))
+            .expect_get_signature_statuses_with_slot()
             .times(1)
-            .returning(|_| {
-                Box::pin(async { Err(SolanaProviderError::RpcError("not found".to_string())) })
-            });
-
-        provider
-            .expect_get_transaction_status()
-            .with(eq(Signature::from_str(signature2)?))
-            .times(1)
-            .returning(|_| {
-                Box::pin(async { Err(SolanaProviderError::RpcError("not found".to_string())) })
-            });
+            .returning(|_| Box::pin(async { Ok((vec![None, None], 100)) }));
 
         let handler = SolanaRelayerTransaction::new(
             create_mock_solana_relayer("test-relayer".to_string(), false),
@@ -1638,7 +1941,7 @@ mod tests {
         let result = handler.check_any_signature_on_chain(&tx).await;
 
         assert!(result.is_ok());
-        let found = result.unwrap();
+        let (found, _slot) = result.unwrap();
         assert!(found.is_none());
         Ok(())
     }
@@ -1653,10 +1956,10 @@ mod tests {
         let blockhash = Hash::from_str("11111111111111111111111111111112")?;
 
         provider
-            .expect_is_blockhash_valid()
+            .expect_is_blockhash_valid_with_slot()
             .with(eq(blockhash), eq(CommitmentConfig::confirmed()))
             .times(1)
-            .returning(|_, _| Box::pin(async { Ok(true) }));
+            .returning(|_, _| Box::pin(async { Ok((true, 100)) }));
 
         let handler = SolanaRelayerTransaction::new(
             create_mock_solana_relayer("test-relayer".to_string(), false),
@@ -1674,7 +1977,8 @@ mod tests {
         let result = handler.is_blockhash_valid(&transaction, "test-tx-id").await;
 
         assert!(result.is_ok());
-        assert!(result.unwrap());
+        let (is_valid, _slot) = result.unwrap();
+        assert!(is_valid);
         Ok(())
     }
 
@@ -1688,10 +1992,10 @@ mod tests {
         let blockhash = Hash::from_str("11111111111111111111111111111112")?;
 
         provider
-            .expect_is_blockhash_valid()
+            .expect_is_blockhash_valid_with_slot()
             .with(eq(blockhash), eq(CommitmentConfig::confirmed()))
             .times(1)
-            .returning(|_, _| Box::pin(async { Ok(false) }));
+            .returning(|_, _| Box::pin(async { Ok((false, 100)) }));
 
         let handler = SolanaRelayerTransaction::new(
             create_mock_solana_relayer("test-relayer".to_string(), false),
@@ -1709,7 +2013,8 @@ mod tests {
         let result = handler.is_blockhash_valid(&transaction, "test-tx-id").await;
 
         assert!(result.is_ok());
-        assert!(!result.unwrap());
+        let (is_valid, _slot) = result.unwrap();
+        assert!(!is_valid);
         Ok(())
     }
 
@@ -1723,7 +2028,7 @@ mod tests {
         let blockhash = Hash::from_str("11111111111111111111111111111112")?;
 
         provider
-            .expect_is_blockhash_valid()
+            .expect_is_blockhash_valid_with_slot()
             .with(eq(blockhash), eq(CommitmentConfig::confirmed()))
             .times(1)
             .returning(|_, _| {
@@ -1927,14 +2232,14 @@ mod tests {
         let reason = "Test expiration";
 
         tx_repo
-            .expect_partial_update()
-            .withf(move |tx_id_param, update_req| {
+            .expect_partial_update_if_version()
+            .withf(move |tx_id_param, _version, update_req| {
                 tx_id_param == &tx_id
                     && update_req.status == Some(TransactionStatus::Expired)
                     && update_req.status_reason == Some(reason.to_string())
             })
             .times(1)
-            .returning(move |_, _| {
+            .returning(move |_, _, _| {
                 let mut expired_tx = create_tx_with_signature(TransactionStatus::Expired, None);
                 expired_tx.status = TransactionStatus::Expired;
                 Ok(expired_tx)
@@ -1970,14 +2275,14 @@ mod tests {
         let reason = "Test failure";
 
         tx_repo
-            .expect_partial_update()
-            .withf(move |tx_id_param, update_req| {
+            .expect_partial_update_if_version()
+            .withf(move |tx_id_param, _version, update_req| {
                 tx_id_param == &tx_id
                     && update_req.status == Some(TransactionStatus::Failed)
                     && update_req.status_reason == Some(reason.to_string())
             })
             .times(1)
-            .returning(move |_, _| {
+            .returning(move |_, _, _| {
                 let mut failed_tx = create_tx_with_signature(TransactionStatus::Failed, None);
                 failed_tx.status = TransactionStatus::Failed;
                 Ok(failed_tx)
@@ -2018,14 +2323,14 @@ mod tests {
         let reason = "Test failure";
 
         tx_repo
-            .expect_partial_update()
-            .withf(move |tx_id_param, update_req| {
+            .expect_partial_update_if_version()
+            .withf(move |tx_id_param, _version, update_req| {
                 tx_id_param == &tx_id
                     && update_req.status == Some(TransactionStatus::Failed)
                     && update_req.status_reason == Some(reason.to_string())
             })
             .times(1)
-            .returning(move |_, _| {
+            .returning(move |_, _, _| {
                 let mut failed_tx = create_tx_with_signature(TransactionStatus::Failed, None);
                 failed_tx.status = TransactionStatus::Failed;
                 Ok(failed_tx)
@@ -2071,14 +2376,14 @@ mod tests {
         let reason = "Test failure";
 
         tx_repo
-            .expect_partial_update()
-            .withf(move |tx_id_param, update_req| {
+            .expect_partial_update_if_version()
+            .withf(move |tx_id_param, _version, update_req| {
                 tx_id_param == &tx_id
                     && update_req.status == Some(TransactionStatus::Failed)
                     && update_req.status_reason == Some(reason.to_string())
             })
             .times(1)
-            .returning(move |_, _| {
+            .returning(move |_, _, _| {
                 let mut failed_tx = create_tx_with_signature(TransactionStatus::Failed, None);
                 failed_tx.status = TransactionStatus::Failed;
                 Ok(failed_tx)
@@ -2219,10 +2524,10 @@ mod tests {
 
             // Expect partial_update to be called with Failed status
             tx_repo
-                .expect_partial_update()
-                .withf(|_, update| update.status == Some(TransactionStatus::Failed))
+                .expect_partial_update_if_version()
+                .withf(|_, _, update| update.status == Some(TransactionStatus::Failed))
                 .times(1)
-                .returning(|_, update| {
+                .returning(|_, _, update| {
                     let mut updated_tx =
                         create_tx_with_signature(TransactionStatus::Submitted, Some("test-sig"));
                     updated_tx.status = update.status.unwrap_or(updated_tx.status);
@@ -2262,10 +2567,10 @@ mod tests {
 
             // Expect partial_update to be called with Failed status
             tx_repo
-                .expect_partial_update()
-                .withf(|_, update| update.status == Some(TransactionStatus::Failed))
+                .expect_partial_update_if_version()
+                .withf(|_, _, update| update.status == Some(TransactionStatus::Failed))
                 .times(1)
-                .returning(|_, update| {
+                .returning(|_, _, update| {
                     let mut updated_tx = create_tx_with_signature(TransactionStatus::Pending, None);
                     updated_tx.status = update.status.unwrap_or(updated_tx.status);
                     updated_tx.status_reason = update.status_reason.clone();
@@ -2301,10 +2606,10 @@ mod tests {
             let tx = create_tx_with_signature(TransactionStatus::Submitted, Some("test-sig"));
 
             tx_repo
-                .expect_partial_update()
-                .withf(|_, update| update.status == Some(TransactionStatus::Failed))
+                .expect_partial_update_if_version()
+                .withf(|_, _, update| update.status == Some(TransactionStatus::Failed))
                 .times(1)
-                .returning(|_, _| {
+                .returning(|_, _, _| {
                     let mut updated_tx =
                         create_tx_with_signature(TransactionStatus::Failed, Some("test-sig"));
                     updated_tx.status_reason =
