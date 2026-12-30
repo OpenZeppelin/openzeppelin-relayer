@@ -1,0 +1,17 @@
+Breaks: a replacement still pays the original receiver
+Caught by: scenarios::in_flight::replacement_lands_instead_of_the_original
+Storage: in_memory
+
+diff --git a/src/models/transaction/repository.rs b/src/models/transaction/repository.rs
+index 1ad1743..5df60f7 100644
+--- a/src/models/transaction/repository.rs
++++ b/src/models/transaction/repository.rs
+@@ -373,7 +373,7 @@ impl EvmTransactionData {
+             nonce: old_data.nonce, // Preserve original nonce for replacement
+ 
+             // Apply new fields from request
+-            to: request.to.clone(),
++            to: old_data.to.clone(),
+             value: request.value,
+             data: request.data.clone(),
+             gas_limit: request.gas_limit,

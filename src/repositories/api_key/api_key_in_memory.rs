@@ -67,8 +67,19 @@ impl ApiKeyRepositoryTrait for InMemoryApiKeyRepository {
         &self,
         query: PaginationQuery,
     ) -> Result<PaginatedResult<ApiKeyRepoModel>, RepositoryError> {
+        if query.page == 0 {
+            return Err(RepositoryError::InvalidData(
+                "page must be greater than 0".to_string(),
+            ));
+        }
+        if query.per_page == 0 {
+            return Err(RepositoryError::InvalidData(
+                "per_page must be greater than 0".to_string(),
+            ));
+        }
+
         let total = self.count().await?;
-        let start = ((query.page - 1) * query.per_page) as usize;
+        let start = query.offset();
 
         let items = self
             .store

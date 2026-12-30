@@ -18,82 +18,45 @@ This guide covers how to run, create, and maintain integration tests for the Ope
 
 ## Quick Start
 
-### Local Mode (Default)
-
-Uses local Anvil node - no testnet funds needed!
+### Local stack (default)
 
 ```bash
-# 1. One-time setup: Create Anvil keystore
-# Replace ANVIL_PRIVATE_KEY with one of Anvil's pre-funded account private keys.
-# Anvil starts with 10 funded test accounts. Example (Account 0):
-# Run `anvil` to see all available accounts and their private keys.
-cast wallet import anvil-test \
+scripts/run-e2e.sh                       # everything, in-memory storage, about 5 minutes
+scripts/run-e2e.sh --storage redis       # everything, Redis storage, about 9 minutes
+scripts/run-e2e.sh scenarios::outages    # only tests whose name contains this
+scripts/run-e2e.sh --coverage            # also report which relayer code ran
+```
+
+The script builds the relayer, starts Redis, Anvil and the relayer on free ports, runs
+the tests and stops everything. It needs no configuration, Docker, secrets or testnet
+funds. This is also what CI runs.
+
+It needs `cargo`, `redis-server`, `anvil` and `cast` ([Foundry](https://getfoundry.sh)),
+`node`, `pnpm`, `jq`, `curl` and `openssl`. On macOS: `brew install redis jq pnpm`.
+
+Logs are in `target/e2e/<storage>/`. Use `--keep` to leave the stack running and look
+around, and `scripts/run-e2e.sh stop` to stop it.
+
+The Redis run is the more complete one: the restart and nonce drift tests need storage
+that outlives the process.
+
+### Local stack in Docker
+
+Builds the production image and tests that. Slower, and needs a keystore and an env file:
+
+```bash
+# 1. One-time setup: create the Anvil keystore. Run `anvil` to see its private keys.
+cast wallet import anvil-test.json \
   --private-key ANVIL_PRIVATE_KEY \
   --keystore-dir tests/integration/config/local/keys \
   --unsafe-password "test"
 
-mv tests/integration/config/local/keys/anvil-test \
-   tests/integration/config/local/keys/anvil-test.json
-
-# 2. Copy and configure environment
+# 2. Copy and configure environment (any API key of 32 or more characters works, KEYSTORE_PASSPHRASE=test)
 cp .env.integration.example .env.integration
-# Edit .env.integration with your API key (any value works for local mode)
 
-# 3. Run tests via Docker
+# 3. Run tests
 ./scripts/run-integration-docker.sh
-
-# Note: Docker mode uses the local-anvil-integration network config with "anvil:8545" RPC URL.
-# The integration test config is already set up correctly.
 ```
-
-### Standalone Mode (Local Development)
-
-For faster iteration with `cargo run` and `cargo test`:
-
-```bash
-# 1. One-time setup: Add Anvil relayer to your config/config.json
-# You can copy the relayer and signer configuration from:
-# tests/integration/config/local-standalone/config.json
-#
-# Add the relayer entry to the "relayers" array in config/config.json:
-# {
-#   "id": "anvil-relayer",
-#   "name": "Standalone Anvil Relayer",
-#   "network": "localhost-anvil",
-#   "paused": false,
-#   "signer_id": "anvil-signer",
-#   "network_type": "evm",
-#   "policies": { "min_balance": 0 }
-# }
-#
-# Also add the signer entry to the "signers" array:
-# {
-#   "id": "anvil-signer",
-#   "type": "local",
-#   "config": {
-#     "path": "tests/integration/config/local/keys/anvil-test.json",
-#     "passphrase": { "type": "plain", "value": "test" }
-#   }
-# }
-#
-# Note: Standalone mode uses the "localhost-anvil" network which points to http://localhost:8545
-# Docker integration tests use "localhost-anvil-docker" which points to http://anvil:8545
-
-# 2. Start relayer in one terminal
-cargo run
-
-# 3. Run tests (automatically starts Anvil if needed)
-cargo make integration-test-standalone
-
-# 4. When done, stop Anvil
-./scripts/anvil-local.sh stop
-```
-
-The `integration-test-standalone` command will:
-
-- ✅ Automatically start Anvil and deploy contracts if not running
-- ✅ Check if the relayer is healthy before running tests
-- ✅ Provide clear instructions if something is missing
 
 ### Testnet Mode
 
@@ -117,7 +80,7 @@ MODE=testnet ./scripts/run-integration-docker.sh
 
 ## Prerequisites
 
-### Docker-based Testing (Recommended)
+### Docker-based Testing
 
 - Docker and Docker Compose
 - `.env.integration` file configured
@@ -127,12 +90,7 @@ MODE=testnet ./scripts/run-integration-docker.sh
   - Copy from `config.example.json` and `registry.example.json` as needed
   - **Note**: Tests discover relayers via the API, not config files
 
-### Local Testing
-
-- Rust 1.88+
-- Running Redis instance
-- Running Relayer service
-- Funded test wallet on target networks
+See [Quick Start](#quick-start) for what `scripts/run-e2e.sh` needs.
 
 ---
 
@@ -265,13 +223,13 @@ Then update the `KEYSTORE_PASSPHRASE` field in your `.env.integration` file with
 
 ## Running Tests
 
-### Via Docker (Recommended)
+### Via Docker
 
 The Docker setup handles Redis, Relayer, and test execution automatically.
 
 ```bash
-# Run all tests (Default MODE=local)
-MODE=testnet ./scripts/run-integration-docker.sh
+# Run all tests (MODE=local by default, MODE=testnet for testnets)
+./scripts/run-integration-docker.sh
 
 # Build images only
 ./scripts/run-integration-docker.sh build
@@ -306,46 +264,72 @@ To test specific networks, edit `tests/integration/config/registry.json` and set
 }
 ```
 
-```
-
 ---
 
 ## Writing Tests
 
-### Directory Structure
-
-The integration tests are organized for easy navigation:
+### Where a test goes
 
 ```
-
 tests/integration/
-├── README.md # This file
-├── tests/ # ✅ ALL test files go here
-│ ├── mod.rs
-│ ├── authorization.rs # API authorization tests
-│ └── evm/ # EVM network tests
-│ ├── mod.rs
-│ ├── basic_transfer.rs
-│ └── contract_interaction.rs
-├── common/ # 🔧 Shared utilities and helpers
-│ ├── mod.rs
-│ ├── client.rs # RelayerClient for API calls
-│ ├── confirmation.rs # Transaction confirmation helpers
-│ ├── context.rs # Multi-network test runner
-│ ├── evm_helpers.rs # EVM-specific utilities
-│ ├── network_selection.rs
-│ └── registry.rs # Test registry utilities
-├── config/ # ⚙️ Configuration files
-│ ├── config.example.json
-│ └── registry.example.json
-└── contracts/ # 📜 Smart contracts (Foundry)
-├── README.md
-├── foundry.toml
-└── src/
-
+├── tests/
+│   ├── scenarios/     # Behaviour on the local stack, checked on the chain
+│   ├── evm/           # Smoke tests that run on every enabled network, testnets included
+│   └── *_api.rs       # One file per REST resource
+├── controls/          # Patches that break the relayer on purpose, see below
+├── common/
+│   ├── client.rs      # RelayerClient, one method per endpoint, and `expect_status`
+│   ├── scenario.rs    # Isolated relayer per scenario
+│   ├── anvil.rs       # Reads and steers the local node
+│   ├── servers.rs     # RPC proxy with fault injection, webhook receiver
+│   └── context.rs     # Runs an evm/ test on each network and relayer
+├── config/            # Templates and mode-specific configuration
+└── contracts/         # Test contracts (Foundry)
 ```
 
-**Key principle:** Look in `tests/` for test files, `common/` for helpers.
+### Scenarios
+
+A scenario states one promise the relayer makes and checks it independently of the
+relayer. Each gets its own funded signer and relayer, so nonces and balances are exact:
+
+```rust
+#[tokio::test]
+#[serial]
+async fn transfer_reaches_the_recipient() {
+    let Some(s) = Scenario::local().await else {
+        return;
+    };
+    let relayer = s.relayer().await;
+    let recipient = fresh_address();
+
+    let sent = relayer.send(transfer(&recipient, 7)).await;
+    relayer.wait_for(&sent.id, "confirmed", SETTLE).await;
+
+    s.assert_received(&recipient, 7).await; // asks the node, not the relayer
+    relayer.cleanup().await;
+}
+```
+
+- Assert the outcome on the chain. A `confirmed` status alone is the relayer's own claim.
+- Assert exact statuses with `expect_status(result, StatusCode::BAD_REQUEST)`.
+- Use `with_mining_paused` to hold a transaction in the mempool, `FaultProxy` for RPC
+  failures, and `eventually` instead of a fixed sleep.
+- A missing prerequisite must fail: call `missing_prerequisite("...")` before returning.
+  `STRICT_E2E=false` turns these failures into skips.
+
+### Negative controls
+
+A test that cannot fail protects nothing. Each patch in `controls/` breaks one rule in
+the relayer and names the scenario that must notice:
+
+```bash
+scripts/run-e2e-controls.sh                    # all, about a minute each
+scripts/run-e2e-controls.sh whitelist-ignored  # one
+```
+
+`DETECTED` is the good result. `MISSED` means the scenario passes on broken code and has
+to be improved. `STALE` means the patch has to be updated to the current code. When you
+add a scenario for an important rule, add a control for it.
 
 ---
 
@@ -354,7 +338,7 @@ tests/integration/
 ### Naming Conventions
 
 - Test files: `snake_case.rs`
-- Test functions: `test_<feature>_<scenario>`
+- Test functions: `test_<feature>_<scenario>`; scenarios are named after the promise they check
 - Integration tests are gated behind the `integration-tests` feature flag
 
 ### Test Categories
@@ -363,8 +347,7 @@ tests/integration/
 | ------------- | ---------------------------------- | -------------------- |
 | API Tests     | `tests/integration/tests/`         | Test REST endpoints  |
 | EVM Tests     | `tests/integration/tests/evm/`     | EVM chain operations |
-| Solana Tests  | `tests/integration/tests/solana/`  | Solana operations    |
-| Stellar Tests | `tests/integration/tests/stellar/` | Stellar operations   |
+| Scenarios     | `tests/integration/tests/scenarios/` | Behaviour on the local stack |
 
 ### Test Contracts
 
@@ -384,6 +367,9 @@ The test registry is a centralized configuration file that stores network-specif
 
 ```
 
+config/
+└── config.test.json # Relayer config used by scripts/run-e2e.sh (tracked in git)
+
 tests/integration/config/
 ├── config.example.json # Template relayer config (tracked in git)
 ├── registry.example.json # Template registry config (tracked in git)
@@ -392,8 +378,6 @@ tests/integration/config/
 │ ├── registry.json # Network metadata for tests (gitignored)
 │ └── keys/
 │ └── anvil-test.json # Anvil keystore (gitignored)
-├── local-standalone/ # Standalone Mode - registry only
-│ └── registry.json # Network metadata for standalone tests (gitignored)
 └── testnet/ # Testnet Mode configs
 ├── config.json # Relayer config for starting service (gitignored)
 ├── registry.json # Network metadata for tests (gitignored)
@@ -583,3 +567,15 @@ If tests leave behind resources:
 # Or manually
 docker-compose -f docker-compose.integration.yml down -v --remove-orphans
 ```
+
+---
+
+## CI Integration
+
+| Workflow                 | When                                   | What                                                     |
+| ------------------------ | -------------------------------------- | -------------------------------------------------------- |
+| `e2e.yaml`               | Pull requests labelled `run-e2e`, and every push to `main` | `scripts/run-e2e.sh` with in-memory and Redis storage    |
+| `e2e.yaml`               | Mondays, or started by hand            | Negative controls                                        |
+| `integration-tests.yaml` | Started by hand                        | Testnets with a KMS signer                               |
+
+When the `E2E` job fails, the relayer and node logs are attached to the run.

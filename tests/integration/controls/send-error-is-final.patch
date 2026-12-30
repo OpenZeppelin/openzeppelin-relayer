@@ -1,0 +1,20 @@
+Breaks: a failed broadcast reply marks the transaction as failed
+Caught by: scenarios::outages::lost_broadcast_reply_does_not_send_twice
+Storage: in_memory
+
+diff --git a/src/domain/transaction/evm/evm_transaction.rs b/src/domain/transaction/evm/evm_transaction.rs
+index 1d83c09..798ffdb 100644
+--- a/src/domain/transaction/evm/evm_transaction.rs
++++ b/src/domain/transaction/evm/evm_transaction.rs
+@@ -228,6 +228,11 @@ where
+         let accepted = match self.provider.send_raw_transaction(raw_tx).await {
+             Ok(_) => true,
+             Err(e) => {
++                let failed = TransactionUpdateRequest {
++                    status: Some(TransactionStatus::Failed),
++                    ..Default::default()
++                };
++                let tx = self.cas_update(&tx, failed).await?;
+                 let error_kind = Self::classify_submission_error(&e);
+ 
+                 match (&tx.status, &error_kind) {

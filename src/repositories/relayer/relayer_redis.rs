@@ -267,8 +267,11 @@ impl Repository<RelayerRepoModel, String> for RedisRelayerRepository {
                 .await
                 .map_err(|e| self.map_redis_error(e, "list_paginated_members"))?;
 
-            let start = ((query.page - 1) * query.per_page) as usize;
-            let end = (start + query.per_page as usize).min(all_ids.len());
+            // A page past the end is empty, not an error.
+            let start = query.offset().min(all_ids.len());
+            let end = start
+                .saturating_add(query.per_page as usize)
+                .min(all_ids.len());
 
             (total, all_ids[start..end].to_vec())
             // Connection dropped here before nested call to avoid connection doubling
@@ -840,6 +843,15 @@ mod tests {
         assert!(result.total >= 2);
         assert_eq!(result.page, 1);
         assert_eq!(result.per_page, 10);
+
+        // A page past the end is empty.
+        let beyond = PaginationQuery {
+            page: 999_999,
+            per_page: 10,
+        };
+        let result = repo.list_paginated(beyond).await.unwrap();
+        assert!(result.items.is_empty());
+        assert!(result.total >= 2);
     }
 
     #[ignore = "Requires active Redis instance"]

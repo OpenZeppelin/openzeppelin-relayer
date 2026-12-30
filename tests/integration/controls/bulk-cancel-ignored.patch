@@ -1,0 +1,15 @@
+Breaks: deleting pending transactions leaves them in flight
+Caught by: scenarios::in_flight::deleting_pending_transactions_cancels_all_of_them
+Storage: in_memory
+
+--- a/src/jobs/handlers/transaction_submission_handler.rs
++++ b/src/jobs/handlers/transaction_submission_handler.rs
+@@ -175,7 +175,7 @@
+             cancel_with_retry(
+                 transaction,
+                 || get_transaction_by_id_on_primary(tx_id.clone(), state),
+-                |tx| relayer_transaction.cancel_transaction(tx),
++                |tx| relayer_transaction.submit_transaction(tx),
+             )
+             .await?;
+         }

@@ -64,3 +64,13 @@ $ forge --help
 $ anvil --help
 $ cast --help
 ```
+
+## Counter.runtime.hex
+
+Runtime bytecode of `src/Counter.sol`, installed on the local node by `scripts/run-e2e.sh`
+and the scenarios so they need no Solidity compiler. After changing the contract:
+
+```shell
+$ forge build --use 0.8.28 --optimize --optimizer-runs 200 --evm-version paris
+$ jq -r .deployedBytecode.object out/Counter.sol/Counter.json > Counter.runtime.hex
+```

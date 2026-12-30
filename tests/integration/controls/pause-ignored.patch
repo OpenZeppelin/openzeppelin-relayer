@@ -1,0 +1,17 @@
+Breaks: a paused relayer keeps sending
+Caught by: scenarios::policies::paused_relayer_sends_and_signs_nothing
+Storage: in_memory
+
+diff --git a/src/models/relayer/repository.rs b/src/models/relayer/repository.rs
+index 82622ed..30fd5bf 100644
+--- a/src/models/relayer/repository.rs
++++ b/src/models/relayer/repository.rs
+@@ -54,7 +54,7 @@ pub struct RelayerRepoModel {
+ 
+ impl RelayerRepoModel {
+     pub fn validate_active_state(&self) -> Result<(), RelayerError> {
+-        if self.paused {
++        if self.paused && self.system_disabled {
+             return Err(RelayerError::RelayerPaused);
+         }
+ 

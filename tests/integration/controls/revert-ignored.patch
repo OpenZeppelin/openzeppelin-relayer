@@ -1,0 +1,17 @@
+Breaks: a reverted transaction is reported as confirmed
+Caught by: scenarios::delivery::reverted_transaction_is_reported_as_failed
+Storage: in_memory
+
+diff --git a/src/domain/transaction/evm/status.rs b/src/domain/transaction/evm/status.rs
+index e89c131..d587302 100644
+--- a/src/domain/transaction/evm/status.rs
++++ b/src/domain/transaction/evm/status.rs
+@@ -399,7 +399,7 @@ where
+         let evm_data = tx.network_data.get_evm_transaction_data()?;
+         let tx_hash = evm_data.hash.as_deref().unwrap_or_default();
+         if !receipt.inner.status() {
+-            return Ok(TransactionStatus::Failed);
++            return Ok(TransactionStatus::Confirmed);
+         }
+         let last_block_number = match self.provider().get_block_number().await {
+             Ok(block) => block,

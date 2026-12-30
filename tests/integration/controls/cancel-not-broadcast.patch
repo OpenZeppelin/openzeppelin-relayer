@@ -1,0 +1,17 @@
+Breaks: cancelling only updates the record
+Caught by: scenarios::in_flight::cancelled_transaction_never_pays_out
+Storage: in_memory
+
+diff --git a/src/domain/transaction/evm/evm_transaction.rs b/src/domain/transaction/evm/evm_transaction.rs
+index 1d83c09..a0f48d2 100644
+--- a/src/domain/transaction/evm/evm_transaction.rs
++++ b/src/domain/transaction/evm/evm_transaction.rs
+@@ -1735,7 +1735,7 @@ where
+         )?;
+ 
+         // If the transaction is in Pending state, we can just update its status
+-        if tx.status == TransactionStatus::Pending {
++        if tx.status != TransactionStatus::Confirmed {
+             debug!("transaction is in pending state, updating status to canceled");
+             return self
+                 .update_transaction_status(

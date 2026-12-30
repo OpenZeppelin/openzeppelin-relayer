@@ -63,6 +63,9 @@ services:
     environment:
       - REDIS_URL=redis://redis:6379
       - IN_DOCKER=true
+      # The scenarios send bursts of requests from one address
+      - RATE_LIMIT_REQUESTS_PER_SECOND=1000
+      - RATE_LIMIT_BURST_SIZE=1000
       # Reduce log verbosity during tests - only show WARN and ERROR
       # This filters out verbose OpenTelemetry traces
       - RUST_LOG=warn,openzeppelin_relayer=warn,actix_web=warn,tracing_actix_web=error
@@ -96,6 +99,9 @@ services:
       - .env.integration
     environment:
       - RELAYER_BASE_URL=http://relayer:8080
+      # Scenarios check results on the node and receive webhooks from the relayer
+      - ANVIL_RPC_URL=http://anvil:8545
+      - E2E_CALLBACK_HOST=integration-tests
       # Direct Redis access for tests that manipulate relayer state (e.g. nonce drift)
       - REDIS_URL=redis://redis:6379
       # Test logging configuration

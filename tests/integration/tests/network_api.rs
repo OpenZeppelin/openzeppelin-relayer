@@ -3,8 +3,12 @@
 //! Tests for the network REST API endpoints including listing, retrieving,
 //! and updating network configurations.
 
-use crate::integration::common::client::RelayerClient;
+use crate::integration::common::{
+    client::{expect_status, RelayerClient},
+    missing_prerequisite,
+};
 use openzeppelin_relayer::models::{RpcConfig, UpdateNetworkRequest};
+use reqwest::StatusCode;
 use serial_test::serial;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -17,7 +21,9 @@ use tokio::time::sleep;
 #[tokio::test]
 #[serial]
 async fn test_list_networks() {
-    let client = RelayerClient::from_env().expect("Failed to create client");
+    let Some(client) = RelayerClient::from_env_or_skip().await else {
+        return;
+    };
     let networks = client
         .list_networks(None, None)
         .await
@@ -35,24 +41,37 @@ async fn test_list_networks() {
 #[tokio::test]
 #[serial]
 async fn test_list_networks_pagination() {
-    let client = RelayerClient::from_env().expect("Failed to create client");
+    let Some(client) = RelayerClient::from_env_or_skip().await else {
+        return;
+    };
 
     // Get first page
     let page1 = client
-        .list_networks(Some(1), Some(2))
+        .list_networks_paginated(1, 2)
         .await
         .expect("Failed to list networks page 1");
 
     // Get second page
     let page2 = client
-        .list_networks(Some(2), Some(2))
+        .list_networks_paginated(2, 2)
         .await
         .expect("Failed to list networks page 2");
 
+    if let Some(meta) = page1.pagination {
+        assert_eq!(meta.current_page, 1);
+        assert_eq!(meta.per_page, 2);
+        assert!(meta.total_items >= page1.items.len() as u64);
+    }
+    if let Some(meta) = page2.pagination {
+        assert_eq!(meta.current_page, 2);
+        assert_eq!(meta.per_page, 2);
+        assert!(meta.total_items >= page2.items.len() as u64);
+    }
+
     // Pages should not overlap (if we have enough networks)
-    if !page1.is_empty() && !page2.is_empty() {
-        let page1_ids: std::collections::HashSet<_> = page1.iter().map(|n| &n.id).collect();
-        let page2_ids: std::collections::HashSet<_> = page2.iter().map(|n| &n.id).collect();
+    if !page1.items.is_empty() && !page2.items.is_empty() {
+        let page1_ids: std::collections::HashSet<_> = page1.items.iter().map(|n| &n.id).collect();
+        let page2_ids: std::collections::HashSet<_> = page2.items.iter().map(|n| &n.id).collect();
         assert!(
             page1_ids.is_disjoint(&page2_ids),
             "Page 1 and Page 2 should not have overlapping networks"
@@ -68,7 +87,9 @@ async fn test_list_networks_pagination() {
 #[tokio::test]
 #[serial]
 async fn test_get_network_by_id() {
-    let client = RelayerClient::from_env().expect("Failed to create client");
+    let Some(client) = RelayerClient::from_env_or_skip().await else {
+        return;
+    };
 
     // First, list networks to get a valid network ID
     let networks = client
@@ -97,21 +118,14 @@ async fn test_get_network_by_id() {
 #[tokio::test]
 #[serial]
 async fn test_get_network_not_found() {
-    let client = RelayerClient::from_env().expect("Failed to create client");
+    let Some(client) = RelayerClient::from_env_or_skip().await else {
+        return;
+    };
 
     // Try to get a network that doesn't exist
     let result = client.get_network("nonexistent:network").await;
 
-    assert!(
-        result.is_err(),
-        "Should return an error for non-existent network"
-    );
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("404") || error_msg.contains("not found"),
-        "Error should indicate network not found: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::NOT_FOUND);
 }
 
 // =============================================================================
@@ -175,14 +189,17 @@ async fn wait_for_relayer_recovery(client: &RelayerClient, network_name: &str) {
 #[tokio::test]
 #[serial]
 async fn test_update_network_rpc_urls_simple_format() {
-    let client = RelayerClient::from_env().expect("Failed to create client");
+    let Some(client) = RelayerClient::from_env_or_skip().await else {
+        return;
+    };
 
     // Find a network that's not actively being used by relayers
     // Skip this test if all networks are in use to avoid interfering with relayer tests
     let network = match find_unused_network(&client).await {
         Ok(Some(network)) => network,
         Ok(None) => {
-            return; // Skip test if all networks are in use
+            missing_prerequisite("every network is used by a relayer");
+            return;
         }
         Err(e) => {
             panic!("Failed to find network: {}", e);
@@ -261,14 +278,17 @@ async fn test_update_network_rpc_urls_simple_format() {
 #[tokio::test]
 #[serial]
 async fn test_update_network_rpc_urls_extended_format() {
-    let client = RelayerClient::from_env().expect("Failed to create client");
+    let Some(client) = RelayerClient::from_env_or_skip().await else {
+        return;
+    };
 
     // Find a network that's not actively being used by relayers
     // Skip this test if all networks are in use to avoid interfering with relayer tests
     let network = match find_unused_network(&client).await {
         Ok(Some(network)) => network,
         Ok(None) => {
-            return; // Skip test if all networks are in use
+            missing_prerequisite("every network is used by a relayer");
+            return;
         }
         Err(e) => {
             panic!("Failed to find network: {}", e);
@@ -345,7 +365,9 @@ async fn test_update_network_rpc_urls_extended_format() {
 #[tokio::test]
 #[serial]
 async fn test_update_network_empty_rpc_urls() {
-    let client = RelayerClient::from_env().expect("Failed to create client");
+    let Some(client) = RelayerClient::from_env_or_skip().await else {
+        return;
+    };
 
     // Get an existing network
     let networks = client
@@ -363,22 +385,16 @@ async fn test_update_network_empty_rpc_urls() {
 
     let result = client.update_network(network_id, update_request).await;
 
-    assert!(result.is_err(), "Should fail validation for empty RPC URLs");
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("400")
-            || error_msg.contains("validation")
-            || error_msg.contains("empty"),
-        "Error should indicate validation failure: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::BAD_REQUEST);
 }
 
 /// Tests updating a network with invalid RPC URL format
 #[tokio::test]
 #[serial]
 async fn test_update_network_invalid_rpc_url() {
-    let client = RelayerClient::from_env().expect("Failed to create client");
+    let Some(client) = RelayerClient::from_env_or_skip().await else {
+        return;
+    };
 
     // Get an existing network
     let networks = client
@@ -396,25 +412,16 @@ async fn test_update_network_invalid_rpc_url() {
 
     let result = client.update_network(network_id, update_request).await;
 
-    assert!(
-        result.is_err(),
-        "Should fail validation for invalid RPC URL"
-    );
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("400")
-            || error_msg.contains("validation")
-            || error_msg.contains("invalid"),
-        "Error should indicate validation failure: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::BAD_REQUEST);
 }
 
 /// Tests updating a non-existent network returns 404
 #[tokio::test]
 #[serial]
 async fn test_update_network_not_found() {
-    let client = RelayerClient::from_env().expect("Failed to create client");
+    let Some(client) = RelayerClient::from_env_or_skip().await else {
+        return;
+    };
 
     // Try to update a network that doesn't exist
     let update_request = UpdateNetworkRequest {
@@ -425,23 +432,16 @@ async fn test_update_network_not_found() {
         .update_network("nonexistent:network", update_request)
         .await;
 
-    assert!(
-        result.is_err(),
-        "Should return an error for non-existent network"
-    );
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("404") || error_msg.contains("not found"),
-        "Error should indicate network not found: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::NOT_FOUND);
 }
 
 /// Tests updating a network with empty request (should fail)
 #[tokio::test]
 #[serial]
 async fn test_update_network_empty_request() {
-    let client = RelayerClient::from_env().expect("Failed to create client");
+    let Some(client) = RelayerClient::from_env_or_skip().await else {
+        return;
+    };
 
     // Get an existing network
     let networks = client
@@ -457,11 +457,5 @@ async fn test_update_network_empty_request() {
 
     let result = client.update_network(network_id, update_request).await;
 
-    assert!(result.is_err(), "Should fail when no fields are provided");
-    let error_msg = result.unwrap_err().to_string();
-    assert!(
-        error_msg.contains("400") || error_msg.contains("field") || error_msg.contains("required"),
-        "Error should indicate that at least one field is required: {}",
-        error_msg
-    );
+    expect_status(result, StatusCode::BAD_REQUEST);
 }

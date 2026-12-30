@@ -213,7 +213,10 @@ pub async fn wait_for_receipt(
                 return Ok(());
             }
             Some(TransactionStatus::Failed) => {
-                let error = tx_response.error.as_deref().unwrap_or("Unknown error");
+                let error = tx_response
+                    .status_reason
+                    .as_deref()
+                    .unwrap_or("Unknown error");
                 return Err(eyre::eyre!(
                     "Transaction {} failed on {}: {}",
                     tx_id,

@@ -1,0 +1,17 @@
+Breaks: two transactions can get the same nonce
+Caught by: scenarios::delivery::concurrent_transactions_all_land_with_gapless_nonces
+Storage: in_memory
+
+diff --git a/src/repositories/transaction_counter/transaction_counter_in_memory.rs b/src/repositories/transaction_counter/transaction_counter_in_memory.rs
+index ebf4d76..81361d6 100644
+--- a/src/repositories/transaction_counter/transaction_counter_in_memory.rs
++++ b/src/repositories/transaction_counter/transaction_counter_in_memory.rs
+@@ -41,7 +41,7 @@ impl TransactionCounterTrait for InMemoryTransactionCounter {
+             .entry((relayer_id.to_string(), address.to_string()))
+             .or_insert(0);
+         let current = *entry;
+-        *entry += 1;
++        *entry += current % 2;
+         Ok(current)
+     }
+ 
