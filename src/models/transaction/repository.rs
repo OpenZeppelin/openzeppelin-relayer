@@ -653,9 +653,14 @@ impl TransactionInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StellarTransactionData {
     pub source_account: String,
-    pub fee: Option<i64>,
     // String-encoded to keep large i64s precise through storage serialization;
     // see `serialize_optional_i64`.
+    #[serde(
+        serialize_with = "serialize_optional_i64",
+        deserialize_with = "deserialize_optional_i64",
+        default
+    )]
+    pub fee: Option<i64>,
     #[serde(
         serialize_with = "serialize_optional_i64",
         deserialize_with = "deserialize_optional_i64",
@@ -2577,6 +2582,23 @@ mod tests {
             deserialized_data.source_account
         );
         assert_eq!(original_data.fee, deserialized_data.fee);
+
+        // A large fee is stored as a string, so Redis/Lua `cjson` cannot turn it
+        // into a float. Records that stored it as a number still load.
+        let mut value = serde_json::to_value(&original_data).unwrap();
+        assert_eq!(value["fee"], serde_json::json!("100"));
+        value["fee"] = serde_json::json!(100);
+        let legacy: StellarTransactionData = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.fee, Some(100));
+
+        let large_fee = StellarTransactionData {
+            fee: Some(643918676885761),
+            ..original_data.clone()
+        };
+        let json = serde_json::to_string(&large_fee).unwrap();
+        assert!(json.contains(r#""fee":"643918676885761""#));
+        let reloaded: StellarTransactionData = serde_json::from_str(&json).unwrap();
+        assert_eq!(reloaded.fee, large_fee.fee);
         assert_eq!(
             original_data.sequence_number,
             deserialized_data.sequence_number
