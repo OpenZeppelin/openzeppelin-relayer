@@ -1896,13 +1896,16 @@ where
         // First, create updated EVM data without price parameters
         let updated_evm_data = EvmTransactionData::for_replacement(&old_evm_data, &new_evm_request);
 
+        // Nothing was broadcast for a Pending record, so there is nothing to outbid
+        let skip_min_bump = network.lacks_mempool() || old_tx.status == TransactionStatus::Pending;
+
         // Then determine pricing strategy and calculate price parameters using the updated data
         let price_params = super::replacement::determine_replacement_pricing(
             &old_evm_data,
             &updated_evm_data,
             self.relayer(),
             &self.price_calculator,
-            network.lacks_mempool(),
+            skip_min_bump,
         )
         .await?;
 
