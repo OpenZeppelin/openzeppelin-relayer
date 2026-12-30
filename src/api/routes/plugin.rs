@@ -82,14 +82,16 @@ fn build_plugin_call_request_from_post_body(
     route: &str,
     http_req: &HttpRequest,
     body: &[u8],
-) -> Result<PluginCallRequest, HttpResponse> {
+) -> Result<PluginCallRequest, Box<HttpResponse>> {
     // Parse the body as generic JSON first
     let body_json: serde_json::Value = match serde_json::from_slice(body) {
         Ok(json) => json,
         Err(e) => {
             tracing::error!("Failed to parse request body as JSON: {}", e);
-            return Err(HttpResponse::BadRequest()
-                .json(ApiResponse::<()>::error(format!("Invalid JSON: {e}"))));
+            return Err(Box::new(
+                HttpResponse::BadRequest()
+                    .json(ApiResponse::<()>::error(format!("Invalid JSON: {e}"))),
+            ));
         }
     };
 
@@ -104,11 +106,9 @@ fn build_plugin_call_request_from_post_body(
             }
             Err(e) => {
                 tracing::error!("Failed to deserialize PluginCallRequest: {}", e);
-                Err(
-                    HttpResponse::BadRequest().json(ApiResponse::<()>::error(format!(
-                        "Invalid request format: {e}"
-                    ))),
-                )
+                Err(Box::new(HttpResponse::BadRequest().json(
+                    ApiResponse::<()>::error(format!("Invalid request format: {e}")),
+                )))
             }
         }
     } else {
@@ -142,7 +142,7 @@ async fn plugin_call(
                 PLUGIN_CALLS
                     .with_label_values(&[plugin_id.as_str(), "POST", "400"])
                     .inc();
-                return Ok(resp);
+                return Ok(*resp);
             }
         };
     plugin_call_request.method = Some("POST".to_string());
@@ -303,7 +303,7 @@ mod tests {
                     metadata: None,
                 })
             }
-            Err(resp) => resp,
+            Err(resp) => *resp,
         }
     }
 
