@@ -238,6 +238,9 @@ async fn main() -> Result<()> {
             .service(web::scope("/api/v1").configure(api::routes::configure_routes))
         }
     })
+    // HTTP/1 only. actix-web enables cleartext HTTP/2 by default since 4.19, and its h2 0.3
+    // dependency has no fix for RUSTSEC-2026-0258. Must come before bind.
+    .auto_h2c(false)
     .bind((config.host.as_str(), config.port))
     .wrap_err_with(|| format!("Failed to bind server to {}:{}", config.host, config.port))?
     // Pin HTTP worker count to the resolved budget (was: actix default = host cores,
@@ -267,6 +270,8 @@ async fn main() -> Result<()> {
                     .configure(api::routes::metrics::init)
             })
             .workers(2)
+            // HTTP/1 only, same reason as the API server.
+            .auto_h2c(false)
             .bind((config.host.as_str(), config.metrics_port))
             .wrap_err_with(|| {
                 format!(

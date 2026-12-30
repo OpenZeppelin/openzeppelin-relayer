@@ -27,7 +27,7 @@ aws-sdk-kms = "1.91.0"
 aws-sdk-sqs = "1.56.0"
 aws-smithy-types = "1"
 aws-smithy-runtime-api = "1"
-actix-web = "4"
+actix-web = "4.25"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-error = { version = "0.2" }

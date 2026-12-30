@@ -83,8 +83,8 @@ mod tests {
         let req = test::TestRequest::post().uri("/health").to_request();
         let resp = test::call_service(&app, req).await;
 
-        // POST should return 404 (route only accepts GET)
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        // POST should return 405 (route only accepts GET)
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
     #[actix_web::test]
@@ -94,7 +94,7 @@ mod tests {
         let req = test::TestRequest::post().uri("/ready").to_request();
         let resp = test::call_service(&app, req).await;
 
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
     // =========================================================================
