@@ -68,7 +68,15 @@ impl TryFrom<StellarTransactionData> for Transaction {
                     None => Memo::None,
                 };
 
-                let fee = data.fee.unwrap_or(STELLAR_DEFAULT_TRANSACTION_FEE);
+                // Only a fee bump can carry an int64 fee
+                let fee = match data.fee {
+                    Some(fee) => u32::try_from(fee).map_err(|_| {
+                        SignerError::ConversionError(format!(
+                            "Transaction fee ({fee}) does not fit in uint32"
+                        ))
+                    })?,
+                    None => STELLAR_DEFAULT_TRANSACTION_FEE,
+                };
                 let sequence = data.sequence_number.unwrap_or(0);
 
                 let source_account =
@@ -158,6 +166,35 @@ mod tests {
         assert_eq!(tx.fee, 100);
         assert_eq!(tx.seq_num.0, 1);
         assert_eq!(tx.operations.len(), 1);
+    }
+
+    #[test]
+    fn test_transaction_fee_above_u32_is_rejected() {
+        let mut data = StellarTransactionData {
+            source_account: TEST_PK.to_string(),
+            fee: Some(i64::from(u32::MAX)),
+            sequence_number: Some(1),
+            memo: None,
+            valid_until: None,
+            transaction_input: crate::models::TransactionInput::Operations(vec![
+                OperationSpec::Payment {
+                    destination: TEST_PK.to_string(),
+                    amount: 1000,
+                    asset: AssetSpec::Native,
+                },
+            ]),
+            network_passphrase: "Test SDF Network ; September 2015".to_string(),
+            signatures: Vec::new(),
+            hash: None,
+            simulation_transaction_data: None,
+            signed_envelope_xdr: None,
+            transaction_result_xdr: None,
+        };
+        assert_eq!(Transaction::try_from(data.clone()).unwrap().fee, u32::MAX);
+
+        data.fee = Some(i64::from(u32::MAX) + 1);
+        let err = Transaction::try_from(data).unwrap_err();
+        assert!(err.to_string().contains("does not fit in uint32"));
     }
 
     #[test]

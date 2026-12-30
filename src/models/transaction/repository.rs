@@ -653,7 +653,7 @@ impl TransactionInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StellarTransactionData {
     pub source_account: String,
-    pub fee: Option<u32>,
+    pub fee: Option<i64>,
     // String-encoded to keep large i64s precise through storage serialization;
     // see `serialize_optional_i64`.
     #[serde(
@@ -715,7 +715,7 @@ impl StellarTransactionData {
     ///
     /// # Returns
     /// The updated `StellarTransactionData` with the specified fee
-    pub fn with_fee(mut self, fee: u32) -> Self {
+    pub fn with_fee(mut self, fee: i64) -> Self {
         self.fee = Some(fee);
         self
     }
@@ -916,7 +916,7 @@ impl StellarTransactionData {
         let updated_fee = u32::try_from(inclusion_fee + resource_fee)
             .map_err(|_| SignerError::ConversionError("Fee too high".to_string()))?
             .max(STELLAR_DEFAULT_TRANSACTION_FEE);
-        self.fee = Some(updated_fee);
+        self.fee = Some(i64::from(updated_fee));
 
         // Store simulation transaction data for TransactionExt::V1
         self.simulation_transaction_data = Some(sim_response.transaction_data);

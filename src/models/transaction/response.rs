@@ -114,7 +114,8 @@ pub struct StellarTransactionResponse {
     #[schema(nullable = false)]
     pub confirmed_at: Option<String>,
     pub source_account: String,
-    pub fee: u32,
+    #[schema(minimum = 0)]
+    pub fee: i64,
     /// Stellar sequence number encoded as a decimal string to preserve precision.
     #[serde(serialize_with = "serialize_i64", deserialize_with = "deserialize_i64")]
     #[schema(value_type = String, pattern = "^-?[0-9]+$")]

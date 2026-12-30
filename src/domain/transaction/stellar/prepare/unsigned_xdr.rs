@@ -464,7 +464,7 @@ where
                 TransactionEnvelope::Tx(e) => e.tx.fee,
                 _ => STELLAR_DEFAULT_TRANSACTION_FEE,
             };
-            stellar_data.with_fee(fee)
+            stellar_data.with_fee(i64::from(fee))
         }
     };
 
@@ -1602,7 +1602,7 @@ mod tests {
         assert!(result.is_ok(), "Expected success, got: {:?}", result);
         let updated_data = result.unwrap();
         // fee = 1 op * 100 (STELLAR_DEFAULT_TRANSACTION_FEE) + 7500 = 7600
-        assert_eq!(updated_data.fee, Some(100 + min_resource_fee as u32));
+        assert_eq!(updated_data.fee, Some(100 + min_resource_fee as i64));
     }
 
     #[tokio::test]
