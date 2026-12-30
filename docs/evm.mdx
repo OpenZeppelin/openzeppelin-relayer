@@ -9,7 +9,7 @@ OpenZeppelin Relayer provides comprehensive support for EVM (Ethereum Virtual Ma
 ## Features
 
 - Advanced gas price management with EIP-1559 support
-- Dynamic gas limit estimation with fallback mechanisms
+- Dynamic gas limit estimation with automatic retries
 - Transaction replacement and acceleration
 - Multi-network support (Ethereum, Arbitrum, Optimism, BSC, Polygon, etc.)
 - Custom RPC endpoints with load balancing and failover
@@ -135,16 +135,11 @@ Enable or disable automatic gas limit estimation:
 
 When disabled, gas limits must be provided explicitly in transaction requests.
 
-The relayer uses a two-tier approach for gas limit estimation:
+When a request has no gas limit, the relayer calls the RPC `eth_estimateGas` method and increases the result by 10% as a safety buffer.
 
-1. **_Primary Method_**: Uses the RPC `estimate_gas` method to calculate gas requirements
-   - The estimated value is increased by 10% as a safety buffer
-   - Provides accurate estimates for most transaction types
-2. **_Fallback Method_**: When RPC estimation fails, default gas limits are applied based on transaction type:
-   - **_Simple ETH transfer_** (no data): 21,000 gas
-   - **_ERC20 transfer_** (`0xa9059cbb`): 65,000 gas
-   - **_ERC721/ERC20 transferFrom_** (`0x23b872dd`): 80,000 gas
-   - **_Complex contracts_** (all other function calls): 200,000 gas
+If the estimation fails, the relayer does not send the transaction. It stays `pending` while the relayer retries, and is marked `failed` if it cannot be prepared within about 2 minutes. The `status_reason` then includes the estimation error, such as the revert reason. This also applies to calls that would revert, because they cannot be estimated. If the relayer balance cannot cover the transaction value, the transaction is marked `failed` immediately. To skip estimation, set `gas_limit` in the request.
+
+Set an explicit `gas_limit` for a call that depends on an earlier transaction, such as a `transferFrom` after an `approve`. Until the earlier transaction is mined, the estimate can fail, and requests sent later can take the lower nonces.
 
 <Callout>
 
