@@ -17,8 +17,9 @@ use crate::{
     jobs::{MockJobProducerTrait, StatusCheckContext, TransactionCommand},
     models::{
         evm::Speed, EvmTransactionData, EvmTransactionDataSignature, EvmTransactionRequest,
-        NetworkTransactionData, NetworkTransactionRequest, NetworkType, RelayerRepoModel,
-        RepositoryError, TransactionRepoModel, TransactionStatus, TransactionUpdateRequest, U256,
+        NetworkTransactionData, NetworkTransactionRequest, NetworkType, RelayerEvmPolicy,
+        RelayerNetworkPolicy, RelayerRepoModel, RepositoryError, TransactionRepoModel,
+        TransactionStatus, TransactionUpdateRequest, U256,
     },
     repositories::{
         InMemoryTransactionCounter, InMemoryTransactionRepository, MockNetworkRepository,
@@ -77,6 +78,8 @@ struct Events {
     chain_nonce: Option<u64>,
     /// When set, only this hash has a receipt.
     receipt_for: Option<&'static str>,
+    /// The market price; `price()` when unset.
+    market: Option<PriceParams>,
 }
 
 struct Harness {
@@ -130,19 +133,26 @@ impl Harness {
         rollup: bool,
         pause_sign: Option<(Arc<Notify>, Arc<Notify>)>,
     ) -> Self {
-        let mut calc = MockPriceCalculatorTrait::new();
-        calc.expect_get_transaction_price_params()
-            .returning(|_, _| Box::pin(async { Ok(price()) }));
-        Self::with_pricing(initial, rollup, pause_sign, calc).await
+        Self::with_policy(initial, rollup, pause_sign, RelayerEvmPolicy::default()).await
+    }
+    async fn with_policy(
+        initial: TransactionRepoModel,
+        rollup: bool,
+        pause_sign: Option<(Arc<Notify>, Arc<Notify>)>,
+        policy: RelayerEvmPolicy,
+    ) -> Self {
+        let repo = Arc::new(InMemoryTransactionRepository::new());
+        Self::with_pricing(initial, rollup, pause_sign, policy, None, repo).await
     }
 
     async fn with_pricing(
         initial: TransactionRepoModel,
         rollup: bool,
         pause_sign: Option<(Arc<Notify>, Arc<Notify>)>,
-        mut calc: MockPriceCalculatorTrait,
+        policy: RelayerEvmPolicy,
+        calculator: Option<MockPriceCalculatorTrait>,
+        repo: Arc<InMemoryTransactionRepository>,
     ) -> Self {
-        let repo = Arc::new(InMemoryTransactionRepository::new());
         let relayer_id = initial.relayer_id.clone();
         repo.create(initial).await.unwrap();
         let counter = Arc::new(InMemoryTransactionCounter::new());
@@ -461,6 +471,7 @@ impl Harness {
         network
             .expect_get_by_name()
             .returning(move |_, _| Ok(Some(model())));
+        let mut calc = calculator.unwrap_or_else(MockPriceCalculatorTrait::new);
         let e = events.clone();
         calc.expect_calculate_bumped_gas_price()
             .returning(move |data, _, force| {
@@ -489,12 +500,19 @@ impl Harness {
                     })
                 })
             });
+        let e = events.clone();
+        calc.expect_get_transaction_price_params()
+            .returning(move |_, _| {
+                let market = e.lock().unwrap().market.clone().unwrap_or_else(price);
+                Box::pin(async move { Ok(market) })
+            });
         let worker = Worker::new(
             RelayerRepoModel {
                 id: relayer_id,
                 address: "0x0000000000000000000000000000000000000001".into(),
                 network: "mainnet".into(),
                 notification_id: Some("notification".into()),
+                policies: RelayerNetworkPolicy::Evm(policy),
                 ..Default::default()
             },
             provider,
@@ -2895,7 +2913,7 @@ fn unprepared_arbitrum_transfer() -> TransactionRepoModel {
 async fn arbitrum_presign_retry_refreshes_only_speed_quotes_at_the_reserved_nonce() {
     use crate::{
         domain::evm::PriceCalculator,
-        models::{EvmNetwork, RelayerEvmPolicy, RelayerNetworkPolicy},
+        models::EvmNetwork,
         services::evm_gas_price::{GasPrices, MockEvmGasPriceServiceTrait, SpeedPrices},
     };
     for (legacy, speed) in [(false, true), (true, true), (false, false), (true, false)] {
@@ -2943,19 +2961,19 @@ async fn arbitrum_presign_retry_refreshes_only_speed_quotes_at_the_reserved_nonc
             .returning(move |data, relayer| {
                 let calculator = calculator.clone();
                 let data = data.clone();
-                let mut relayer = relayer.clone();
-                relayer.policies = RelayerNetworkPolicy::Evm(RelayerEvmPolicy {
-                    gas_price_cap: Some(100),
-                    eip1559_pricing: Some(!legacy),
-                    ..Default::default()
-                });
+                let relayer = relayer.clone();
                 Box::pin(async move {
                     calculator
                         .get_transaction_price_params(&data, &relayer)
                         .await
                 })
             });
-        let h = Harness::with_pricing(record, true, None, calc).await;
+        let policy = RelayerEvmPolicy {
+            gas_price_cap: Some(100),
+            eip1559_pricing: Some(!legacy),
+            ..Default::default()
+        };
+        let h = Harness::with_pricing(record, true, None, policy, Some(calc), Arc::new(InMemoryTransactionRepository::new())).await;
         if !speed {
             // A replacement may switch from speed pricing to an explicit fee.
             // Its new limit, not the old 21,000, determines affordability.

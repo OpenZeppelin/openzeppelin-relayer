@@ -945,15 +945,13 @@ where
         if evm_data.gas_limit.is_some() {
             return Ok(reason);
         }
-        // Leave time for the guarded failure write and any nonce repair.
-        let error = match tokio::time::timeout(
-            StdDuration::from_secs(2),
-            self.estimate_tx_gas_limit(&evm_data, &self.relayer().policies.get_evm_policy()),
-        )
-        .await
+        let error = match self
+            .estimate_tx_gas_limit(&evm_data, &self.relayer().policies.get_evm_policy())
+            .await
         {
-            Err(_) | Ok(Ok(_)) => return Ok(reason),
-            Ok(Err(error)) => error.to_string(),
+            Ok(_) => return Ok(reason),
+            Err(TransactionError::UnexpectedError(msg)) => msg,
+            Err(e) => e.to_string(),
         };
         Ok(Some(match reason {
             Some(reason) => format!("{reason} {error}"),
@@ -3125,15 +3123,15 @@ pub(super) mod tests {
         ) -> TransactionRepoModel {
             let mut tx = make_test_transaction(TransactionStatus::Pending);
             tx.created_at = (Utc::now() - Duration::minutes(3)).to_rfc3339();
-            let mut evm_data = tx.network_data.get_evm_transaction_data().unwrap();
-            evm_data.to = Some(evm_data.from.clone());
-            evm_data.value = U256::from(0);
-            evm_data.data = Some("0x".to_string());
-            evm_data.speed = Some(Speed::Fast);
-            evm_data.gas_limit = gas_limit;
-            evm_data.nonce = nonce;
-            assert!(is_noop(&evm_data));
-            tx.network_data = NetworkTransactionData::Evm(evm_data);
+            if let NetworkTransactionData::Evm(ref mut evm_data) = tx.network_data {
+                evm_data.to = Some(evm_data.from.clone());
+                evm_data.value = U256::from(0);
+                evm_data.data = Some("0x".to_string());
+                evm_data.speed = Some(Speed::Fast);
+                evm_data.gas_limit = gas_limit;
+                evm_data.nonce = nonce;
+                assert!(is_noop(evm_data));
+            }
             tx
         }
 
