@@ -1,21 +1,129 @@
 use crate::constants::{
     ARBITRUM_GAS_LIMIT, ARBITRUM_TIME_TO_RESUBMIT, DEFAULT_GAS_LIMIT, DEFAULT_TRANSACTION_SPEED,
-    DEFAULT_TX_VALID_TIMESPAN, EVM_MIN_AGE_FOR_RESUBMIT_SECONDS, MAXIMUM_NOOP_RETRY_ATTEMPTS,
-    MAXIMUM_TX_ATTEMPTS, MAXIMUM_TX_PAYLOADS,
+    DEFAULT_TX_VALID_TIMESPAN, EVM_MIN_AGE_FOR_RESUBMIT_SECONDS, GAS_LIMIT_BUFFER_MULTIPLIER,
+    MAXIMUM_NOOP_RETRY_ATTEMPTS, MAXIMUM_TX_ATTEMPTS, MAXIMUM_TX_PAYLOADS,
 };
 use crate::domain::get_age_since_created;
 use crate::models::EvmNetwork;
 use crate::models::{
     EvmTransactionData, TransactionError, TransactionRepoModel, TransactionStatus, U256,
 };
-use crate::services::provider::EvmProviderTrait;
+use crate::services::provider::{EvmProviderTrait, ProviderError};
 use crate::utils::{get_resubmit_timeout_for_speed, get_resubmit_timeout_with_backoff};
 use chrono::{DateTime, Duration, Utc};
 use eyre::Result;
 
+// This exact persisted reason is an interlock across job retries and restarts.
+// Keep the active nonce occupied until a receipt or operator reconciliation.
+pub(super) const INTRINSIC_GAS_HOLD: &str =
+    "Arbitrum intrinsic gas too low; automatic sends stopped pending reconciliation";
+
+// Only inspect a definite rejection. A contract revert can quote the same
+// text, so match the leading RPC reason, allowing a suffix with gas details.
+pub(super) fn is_intrinsic_gas_rejection(error: &ProviderError) -> bool {
+    let ProviderError::RpcErrorCode {
+        code: -32000 | -32003,
+        message,
+        ..
+    } = error
+    else {
+        return false;
+    };
+    message
+        .split(':')
+        .next()
+        .is_some_and(|reason| reason.trim().eq_ignore_ascii_case("intrinsic gas too low"))
+}
+
+pub(super) fn is_arbitrum_gas_rejection(chain_id: u64, error: &ProviderError) -> bool {
+    chain_id == crate::constants::ARBITRUM_ONE_CHAIN_ID
+        && !error.is_transient()
+        && is_intrinsic_gas_rejection(error)
+}
+
+/// Do not constrain an estimate with a previously signed payload or its quote.
+pub(super) fn noop_estimate_request(data: &EvmTransactionData) -> EvmTransactionData {
+    EvmTransactionData {
+        gas_price: None,
+        gas_limit: None,
+        nonce: None,
+        max_fee_per_gas: None,
+        max_priority_fee_per_gas: None,
+        signature: None,
+        raw: None,
+        hash: None,
+        ..data.clone()
+    }
+}
+
+/// Both limits come from one RPC response. Avoid rounding a buffered limit
+/// back down or asking a second provider for a potentially different estimate.
+pub(super) struct NoopGasEstimate {
+    pub plain: u64,
+    pub buffered: u64,
+}
+
+impl NoopGasEstimate {
+    fn new(plain: u64) -> Result<Self, TransactionError> {
+        if plain < DEFAULT_GAS_LIMIT {
+            return Err(TransactionError::UnexpectedError(
+                "Invalid Arbitrum gas estimate".into(),
+            ));
+        }
+        let buffered = plain
+            .checked_mul(GAS_LIMIT_BUFFER_MULTIPLIER)
+            .ok_or_else(|| TransactionError::UnexpectedError("Gas estimate overflow".into()))?
+            / 100;
+        Ok(Self { plain, buffered })
+    }
+}
+
+pub(super) async fn estimate_arbitrum_noop_gas<P: EvmProviderTrait>(
+    provider: &P,
+    data: &EvmTransactionData,
+) -> Result<NoopGasEstimate, TransactionError> {
+    NoopGasEstimate::new(provider.estimate_gas(&noop_estimate_request(data)).await?)
+}
+
+// Only an internal NOOP can be re-estimated after a rejection. Persist the
+// decision before the next job so a restart cannot replay the rejected bytes.
+pub(super) const NOOP_REFRESH_REQUIRED: &str =
+    "Arbitrum NOOP rejected for intrinsic gas, awaiting a higher estimate";
+pub(super) const NOOP_REFRESHED: &str =
+    "Arbitrum NOOP gas limit refreshed after intrinsic gas rejection";
+
+pub(super) fn refresh_required(tx: &TransactionRepoModel) -> bool {
+    tx.status_reason.as_deref() == Some(NOOP_REFRESH_REQUIRED)
+        && matches!(&tx.network_data, crate::models::NetworkTransactionData::Evm(data)
+            if data.chain_id == crate::constants::ARBITRUM_ONE_CHAIN_ID && is_noop(data))
+}
+
+/// Legacy Arbitrum replacements may carry the original transaction hash. Neither
+/// the missing submission time nor a 21k self-send is safe to replay.
+/// An explicit rejection hold also covers newer candidates with a higher limit.
+pub(super) fn receipt_only(tx: &TransactionRepoModel, data: &EvmTransactionData) -> bool {
+    data.chain_id == crate::constants::ARBITRUM_ONE_CHAIN_ID
+        && (tx.status_reason.as_deref() == Some(INTRINSIC_GAS_HOLD)
+            // Before versioned save-before-send, a missing send time was
+            // ambiguous. A new release always increments the version.
+            || (tx.version == 0 && tx.status == TransactionStatus::Submitted && tx.sent_at.is_none())
+            || (matches!(
+                tx.status,
+                TransactionStatus::Sent | TransactionStatus::Submitted
+            ) && is_noop(data)
+                && (tx.version == 0 || tx.noop_count.unwrap_or_default() > 0)
+                && data.gas_limit.is_some_and(|gas| gas <= DEFAULT_GAS_LIMIT)))
+}
+
 /// Updates an existing transaction to be a "noop" transaction (transaction to self with zero value and no data)
 /// This is commonly used for cancellation and replacement transactions
-/// For Arbitrum networks, uses eth_estimateGas to account for L1 + L2 costs
+/// On Arbitrum, estimates gas for L1 posting and L2 execution.
+///
+/// # Errors
+///
+/// Arbitrum One requires a provider and a successful estimate. Invalid or
+/// overflowing estimates fail on all Arbitrum networks. Discard the mutated
+/// data on error, as the original signed payload has already been removed.
 pub async fn make_noop<P: EvmProviderTrait>(
     evm_data: &mut EvmTransactionData,
     network: &EvmNetwork,
@@ -32,13 +140,26 @@ pub async fn make_noop<P: EvmProviderTrait>(
     evm_data.signature = None;
 
     // Set gas limit based on network type
-    if network.is_arbitrum() {
+    if evm_data.chain_id == crate::constants::ARBITRUM_ONE_CHAIN_ID {
+        let provider = provider.ok_or_else(|| {
+            TransactionError::NetworkConfiguration(
+                "Arbitrum One NOOPs require a gas estimate".into(),
+            )
+        })?;
+        evm_data.gas_limit = Some(
+            estimate_arbitrum_noop_gas(provider, evm_data)
+                .await?
+                .buffered,
+        );
+    } else if network.is_arbitrum() {
         // For Arbitrum networks, try to estimate gas to account for L1 + L2 costs
         if let Some(provider) = provider {
-            match provider.estimate_gas(evm_data).await {
+            match provider
+                .estimate_gas(&noop_estimate_request(evm_data))
+                .await
+            {
                 Ok(estimated_gas) => {
-                    // Use the estimated gas, but ensure it's at least the default minimum
-                    evm_data.gas_limit = Some(estimated_gas.max(DEFAULT_GAS_LIMIT));
+                    evm_data.gas_limit = Some(NoopGasEstimate::new(estimated_gas)?.buffered);
                 }
                 Err(e) => {
                     // If estimation fails, fall back to a conservative estimate
@@ -504,7 +625,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_make_noop_arbitrum_network() {
+    async fn test_arbitrum_one_requires_provider() {
         let mut evm_data = EvmTransactionData {
             from: "0x1234567890123456789012345678901234567890".to_string(),
             to: Some("0xoriginal_destination".to_string()),
@@ -524,15 +645,23 @@ mod tests {
 
         let network = create_arbitrum_network();
         let result = make_noop(&mut evm_data, &network, None::<&MockEvmProviderTrait>).await;
-        assert!(result.is_ok());
+        assert!(result.is_err());
+        assert!(evm_data.raw.is_none() && evm_data.signature.is_none());
+    }
 
-        // Verify the transaction was updated correctly for Arbitrum
-        assert_eq!(evm_data.gas_limit, Some(50_000)); // Higher gas limit for Arbitrum
-        assert_eq!(evm_data.to.unwrap(), evm_data.from); // Should send to self
-        assert_eq!(evm_data.value, U256::from(0u64)); // Zero value
-        assert_eq!(evm_data.data.unwrap(), "0x"); // Empty data
-        assert_eq!(evm_data.nonce, Some(42)); // Original nonce preserved
-        assert_eq!(evm_data.chain_id, 42161); // Chain ID preserved
+    #[tokio::test]
+    async fn nova_rejects_overflow_instead_of_storing_an_underestimate() {
+        let mut provider = MockEvmProviderTrait::new();
+        provider
+            .expect_estimate_gas()
+            .times(1)
+            .returning(|_| Box::pin(async { Ok(u64::MAX) }));
+        let mut data = EvmTransactionData {
+            chain_id: 42170,
+            ..Default::default()
+        };
+        let result = make_noop(&mut data, &create_arbitrum_nova_network(), Some(&provider)).await;
+        assert!(result.is_err());
     }
 
     #[tokio::test]
@@ -599,7 +728,7 @@ mod tests {
         assert!(result.is_ok());
 
         // Verify the transaction was updated correctly with estimated gas
-        assert_eq!(evm_data.gas_limit, Some(35_000)); // Should use estimated gas
+        assert_eq!(evm_data.gas_limit, Some(38_500)); // Estimated gas with the buffer
         assert_eq!(evm_data.to.unwrap(), evm_data.from); // Should send to self
         assert_eq!(evm_data.value, U256::from(0u64)); // Zero value
         assert_eq!(evm_data.data.unwrap(), "0x"); // Empty data
@@ -635,15 +764,8 @@ mod tests {
 
         let network = create_arbitrum_network();
         let result = make_noop(&mut evm_data, &network, Some(&mock_provider)).await;
-        assert!(result.is_ok());
-
-        // Verify the transaction falls back to conservative estimate
-        assert_eq!(evm_data.gas_limit, Some(50_000)); // Should use fallback gas limit
-        assert_eq!(evm_data.to.unwrap(), evm_data.from); // Should send to self
-        assert_eq!(evm_data.value, U256::from(0u64)); // Zero value
-        assert_eq!(evm_data.data.unwrap(), "0x"); // Empty data
-        assert_eq!(evm_data.nonce, Some(42)); // Original nonce preserved
-        assert_eq!(evm_data.chain_id, 42161); // Chain ID preserved
+        assert!(result.is_err());
+        assert!(evm_data.raw.is_none() && evm_data.signature.is_none());
     }
 
     #[test]

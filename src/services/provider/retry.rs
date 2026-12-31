@@ -234,7 +234,7 @@ where
                     tried_urls.insert(url.clone());
                     (provider, url)
                 }
-                Err(e) => {
+                Err((e, failed_url)) => {
                     last_error = Some(e);
                     failover_count += 1;
 
@@ -243,8 +243,11 @@ where
                         break;
                     }
 
-                    // Mark current as failed to get a different one next time
-                    selector.mark_current_as_failed();
+                    // A selection error has no endpoint to penalize.
+                    if let Some(url) = failed_url {
+                        selector.mark_url_as_failed(&url);
+                        tried_urls.insert(url);
+                    }
                     continue;
                 }
             };
@@ -288,7 +291,7 @@ where
                                 operation_name = %operation_name,
                                 "non-retriable error should mark provider as failed, marking as failed and switching to next provider"
                             );
-                            selector.mark_current_as_failed();
+                            selector.mark_url_as_failed(&provider_url);
                         }
                         return Err(original_err);
                     }
@@ -305,7 +308,7 @@ where
                             max_failovers = %max_failovers,
                             "all retry attempts failed, marking as failed and switching to next provider"
                         );
-                        selector.mark_current_as_failed();
+                        selector.mark_url_as_failed(&provider_url);
                         failover_count += 1;
                     }
                 }
@@ -352,32 +355,32 @@ fn get_provider<P, E, I>(
     operation_name: &str,
     provider_initializer: &I,
     excluded_urls: &HashSet<String>,
-) -> Result<(P, String), E>
+) -> Result<(P, String), (E, Option<String>)>
 where
     E: std::fmt::Display + From<String>,
     I: Fn(&str) -> Result<P, E>,
 {
     // Get the next provider URL from the selector, excluding already tried providers
-    let provider_url = selector
-        .get_client(|url| Ok::<_, eyre::Report>(url.to_string()), excluded_urls)
-        .map_err(|e| {
-            let err_msg = format!("Failed to get provider URL for {operation_name}: {e}");
-            tracing::warn!(operation_name = %operation_name, error = %e, "failed to get provider url");
-            E::from(err_msg)
-        })?;
-
-    // Initialize the provider
-    let provider = provider_initializer(&provider_url).map_err(|e| {
-        tracing::warn!(
-            provider_url = %mask_url(&provider_url),
-            operation_name = %operation_name,
-            error = %e,
-            "failed to initialize provider"
-        );
-        e
+    let provider_url = selector.get_next_url(excluded_urls).map_err(|e| {
+        let err_msg = format!("Failed to get provider URL for {operation_name}: {e}");
+        tracing::warn!(operation_name = %operation_name, error = %e, "failed to get provider url");
+        (E::from(err_msg), None)
     })?;
 
-    Ok((provider, provider_url))
+    // Initialize the provider
+    match provider_initializer(&provider_url) {
+        Ok(provider) => Ok((provider, provider_url)),
+        Err(e) => {
+            let masked_url = mask_url(&provider_url);
+            tracing::warn!(
+                provider_url = %masked_url,
+                operation_name = %operation_name,
+                error = %e,
+                "failed to initialize provider"
+            );
+            Err((e, Some(provider_url)))
+        }
+    }
 }
 
 /// Helper function to try an operation with retries
@@ -832,7 +835,8 @@ mod tests {
 
         let result = get_provider(&selector, "test_operation", &initializer, &HashSet::new());
         assert!(result.is_err());
-        let err = result.unwrap_err();
+        let (err, url) = result.unwrap_err();
+        assert!(url.is_some());
         assert!(format!("{err}").contains("Failed to initialize"));
     }
 
@@ -1379,6 +1383,17 @@ mod tests {
         let (provider, url) = result.unwrap();
         assert_eq!(url, "http://localhost:8545");
         assert_eq!(provider, "provider-http://localhost:8545");
+
+        // When selection itself fails, no endpoint should be blamed.
+        let (error, failed_url) = get_provider(
+            &selector,
+            "test_operation",
+            &provider_initializer,
+            &HashSet::from([url]),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("Failed to get provider URL"));
+        assert_eq!(failed_url, None);
     }
 
     #[tokio::test]
@@ -1473,6 +1488,41 @@ mod tests {
         assert_eq!(
             final_available_count, 0,
             "All providers should be marked as failed, but paused providers can still be used"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn rpc_failure_is_attributed_to_the_request_after_another_selection() {
+        let _guard = setup_test_env();
+        let configs = vec![
+            RpcConfig::new("https://first.example.com/rpc".into()),
+            RpcConfig::new("https://second.example.com/rpc".into()),
+        ];
+        let selector = RpcSelector::new(configs, 1, 60, 60).unwrap();
+        let failed = std::sync::OnceLock::new();
+        let result: Result<(), TestError> = retry_rpc_call(
+            &selector,
+            "interleaved_requests",
+            |_| false,
+            |_| true,
+            |url| Ok(url.to_string()),
+            |url| {
+                // Force a second request to select the other endpoint before
+                // the first reports its error, independent of thread timing.
+                let other = selector.get_current_url().unwrap();
+                assert_ne!(url, other);
+                failed.set(url).unwrap();
+                async move { Err(TestError("provider failed".into())) }
+            },
+            Some(RetryConfig::new(1, 0, 0, 0)),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(selector.available_provider_count(), 1);
+        assert_ne!(
+            selector.get_current_url().unwrap(),
+            failed.into_inner().unwrap()
         );
     }
 

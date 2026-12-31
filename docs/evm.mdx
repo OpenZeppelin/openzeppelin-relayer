@@ -135,17 +135,25 @@ Enable or disable automatic gas limit estimation:
 
 When disabled, gas limits must be provided explicitly in transaction requests.
 
-When a request has no gas limit, the relayer calls the RPC `eth_estimateGas` method and increases the result by 10% as a safety buffer.
+With estimation enabled, the relayer calls `eth_estimateGas` for requests without a gas limit and adds a 10% buffer.
 
-If the estimation fails, the relayer does not send the transaction. It stays `pending` while the relayer retries, and is marked `failed` if it cannot be prepared within about 2 minutes. The `status_reason` then includes the estimation error, such as the revert reason. This also applies to calls that would revert, because they cannot be estimated. If the relayer balance cannot cover the transaction value, the transaction is marked `failed` immediately. To skip estimation, set `gas_limit` in the request.
+If estimation fails, the request stays `pending`. The relayer retries preparation without assigning a new nonce or signing the transaction. If the balance cannot cover the transaction value while preserving the configured `min_balance` reserve, the relayer marks the request `failed` immediately. Otherwise, preparation times out after about two minutes. At timeout the relayer allows up to two seconds for a diagnostic estimate. If it returns an error, the relayer includes it in `status_reason`.
 
-Set an explicit `gas_limit` for a call that depends on an earlier transaction, such as a `transferFrom` after an `approve`. Until the earlier transaction is mined, the estimate can fail, and requests sent later can take the lower nonces.
+A call that depends on an earlier transaction, such as a `transferFrom` after an `approve`, may fail estimation until that transaction is mined. Later requests can receive lower nonces while this call is pending. An explicit `gas_limit` skips estimation, so a reverting call can still consume gas on-chain.
 
-<Callout>
+#### Arbitrum delivery
 
-For advanced users working with complex transactions or custom contracts, it is recommended to include an explicit `gas_limit` parameter in the transaction request to ensure optimal gas usage and avoid estimation errors.
+The relayer uses zero-value self-transfers (NOOPs) to fill nonce gaps or cancel transactions. Arbitrum's L1 data costs can change between estimation and submission. The relayer adds 10% to a successful NOOP estimate. If the buffer is unaffordable during preparation or resubmission, the relayer can reprice a recorded NOOP using a fresh, unbuffered estimate. It checks fees and the balance reserve again before signing. After a rejection, the new limit must still exceed the rejected limit. A user's explicit self-transfer limit stays unchanged.
 
-</Callout>
+On Arbitrum One (chain ID 42161), the worker requires a valid estimate for internal NOOPs. It refreshes the estimate for queued gap fillers and before signing replacements. If signing fails, the worker refreshes speed-based fees on retry and keeps the reserved nonce. Explicit fees stay unchanged. It checks the base fee and configured price cap and reserves only the current on-chain nonce. Other requests wait for the head to advance and remain subject to the preparation timeout.
+
+A definite `intrinsic gas too low` response to stored NOOP bytes permits one higher, re-estimated replacement at the same nonce. A rejected user transaction, a non-increasing replacement limit or a rejection of the repriced payload stops automatic delivery. Timeouts and generic RPC errors do not establish rejection.
+
+The relayer continues checking current and historical receipts while a transaction is held. This also applies to legacy unversioned submitted records without a send time and legacy or relayer-created Arbitrum One NOOPs at or below 21,000 gas. Reconcile the signed hashes and account nonce before any manual recovery. A hold can block later nonces.
+
+When a reservation has no owner on the primary store, blocked requests schedule nonce reconciliation. A failed, unsent gap filler does not immediately schedule its own replacement. A later blocked request can trigger a new scan after the account is funded. The health worker verifies the nonce and stored transactions before changing the counter. If a gap filler cannot be estimated, the worker continues scanning and returns an error so the health queue can retry. Check failed health jobs if retries run out.
+
+**Rollout and rollback.** Drain workers that do not recognize the Arbitrum One hold before enabling this version. Keep older workers off the same queues and transaction store while any held records exist. Before rolling back, stop delivery and reconcile held hashes and account nonces. Older workers can resend stored bytes even when the new worker has stopped delivery.
 
 #### Whitelist Receivers
 

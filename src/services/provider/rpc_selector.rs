@@ -159,36 +159,29 @@ impl RpcSelector {
         self.configs.read().clone()
     }
 
-    /// Marks the current endpoint as failed and forces selection of a different endpoint.
-    ///
-    /// This method is used when a provider consistently fails, and we want to try a different one.
-    /// It adds the current provider to the failed providers set and will avoid selecting it again.
+    /// Mark the last selection as failed. Only use this when no other caller
+    /// can select a provider between selection and reporting the failure.
     pub fn mark_current_as_failed(&self) {
-        info!("Marking current provider as failed");
-        // Only proceed if we have a current provider
-        if self.has_current.load(Ordering::Relaxed) {
+        if self.has_current.swap(false, Ordering::Relaxed) {
             let current = self.current_index.load(Ordering::Relaxed);
             let configs = self.configs.read();
-            let config = &configs[current];
-
-            // Mark this provider as failed in the health store
-            let health_store = RpcHealthStore::instance();
-            use chrono::Duration;
-            health_store.mark_failed(
-                &config.url,
-                self.failure_threshold,
-                Duration::seconds(self.pause_duration_secs as i64),
-                Duration::seconds(self.failure_expiration_secs as i64),
-            );
-
-            // Clear the current provider
-            self.has_current.store(false, Ordering::Relaxed);
-
-            // Move round-robin index forward to avoid selecting the same provider again
+            self.mark_url_as_failed(&configs[current].url);
             if configs.len() > 1 {
                 self.next_index.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Concurrent calls share the selector. Charge the failure to the URL
+    /// used by this attempt, even if a different endpoint is now current.
+    pub(super) fn mark_url_as_failed(&self, url: &str) {
+        info!("Marking RPC provider as failed");
+        RpcHealthStore::instance().mark_failed(
+            url,
+            self.failure_threshold,
+            chrono::Duration::seconds(self.pause_duration_secs as i64),
+            chrono::Duration::seconds(self.failure_expiration_secs as i64),
+        );
     }
 
     /// Creates a weighted distribution for selecting RPC endpoints based on their weights.
@@ -328,8 +321,10 @@ impl RpcSelector {
                 continue;
             }
             // Found a suitable provider
-            // Update the next_index atomically to point after this provider
-            self.next_index.store((index + 1) % len, Ordering::Relaxed);
+            // Account for skipped endpoints without overwriting another caller's turn.
+            if i > 0 {
+                self.next_index.fetch_add(i, Ordering::Relaxed);
+            }
             self.current_index.store(index, Ordering::Relaxed);
             self.has_current.store(true, Ordering::Relaxed);
             return Some((index, configs[index].url.clone()));
@@ -386,7 +381,9 @@ impl RpcSelector {
         }
 
         // Fall back to round-robin selection for non-paused providers
-        let start_index = self.next_index.load(Ordering::Relaxed) % configs.len();
+        // Reserve a turn before checking health so concurrent requests start
+        // at different positions even when every health check is slow.
+        let start_index = self.next_index.fetch_add(1, Ordering::Relaxed) % configs.len();
         if let Some((_, url)) = self.try_round_robin_selection(
             &configs,
             excluded_urls,
@@ -1050,7 +1047,7 @@ mod tests {
                 let url = selector_clone.select_url().unwrap().to_string();
                 if url.contains("test-concurrent1") {
                     // Only mark example1 as failed
-                    selector_clone.mark_current_as_failed();
+                    selector_clone.mark_url_as_failed(&url);
                 }
                 url
             });
@@ -1067,17 +1064,13 @@ mod tests {
         let unique_urls: std::collections::HashSet<String> = urls.into_iter().collect();
         assert!(unique_urls.len() > 1, "Expected multiple unique URLs");
 
-        // After all threads, example1 should be marked as failed (paused)
-        // Selections should prefer non-paused providers
-        let mut found_non_example1 = false;
+        assert_eq!(selector_arc.available_provider_count(), 2);
         for _ in 0..10 {
-            let url = selector_arc.select_url().unwrap().to_string();
-            if !url.contains("test-concurrent1") {
-                found_non_example1 = true;
-            }
+            assert!(!selector_arc
+                .select_url()
+                .unwrap()
+                .contains("test-concurrent1"));
         }
-
-        assert!(found_non_example1, "Should prefer non-paused providers");
     }
 
     #[test]

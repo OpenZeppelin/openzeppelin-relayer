@@ -276,7 +276,7 @@ impl TtlDebounce {
     }
 }
 
-/// Per-relayer debounce for nonce-health job *production* in `detect_nonce_gap_ahead`.
+/// Per-relayer debounce for nonce-health jobs from gap detection and blocked prepares.
 ///
 /// The distributed lock taken when the health job runs already dedupes concurrent
 /// *execution*, but with many transactions stuck on the same gapped relayer, every
@@ -755,6 +755,23 @@ where
             .await
     }
 
+    /// Coalesce blocked requests for the same relayer. A failed enqueue
+    /// must leave the next detection free to retry immediately.
+    pub(super) async fn schedule_debounced_nonce_health(
+        &self,
+        tx: &TransactionRepoModel,
+    ) -> Result<(), TransactionError> {
+        let debounce =
+            NONCE_HEALTH_DEBOUNCE.get_or_init(|| TtlDebounce::new(NONCE_HEALTH_DEBOUNCE_TTL));
+        if debounce.should_fire(&tx.relayer_id) {
+            if let Err(error) = self.schedule_relayer_nonce_health_job(tx).await {
+                debounce.clear(&tx.relayer_id);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     /// Checks whether the tx is blocked by a nonce gap below it.
     ///
     /// 1. Fetches on-chain nonce (single RPC call).
@@ -850,26 +867,8 @@ where
             "nonce gaps confirmed below tx, scheduling nonce health to fill"
         );
 
-        // Debounce job *production* per relayer — detection/return value is unaffected.
-        let debounce =
-            NONCE_HEALTH_DEBOUNCE.get_or_init(|| TtlDebounce::new(NONCE_HEALTH_DEBOUNCE_TTL));
-        if debounce.should_fire(&tx.relayer_id) {
-            if let Err(e) = self.schedule_relayer_nonce_health_job(tx).await {
-                warn!(
-                    tx_id = %tx.id,
-                    error = %e,
-                    "failed to schedule nonce health job for nonce gap"
-                );
-                // A failed enqueue must not hold the window: no job was produced, so
-                // let the next detection on this relayer retry immediately.
-                debounce.clear(&tx.relayer_id);
-            }
-        } else {
-            debug!(
-                tx_id = %tx.id,
-                relayer_id = %tx.relayer_id,
-                "nonce health job production debounced for relayer"
-            );
+        if let Err(e) = self.schedule_debounced_nonce_health(tx).await {
+            warn!(tx_id = %tx.id, error = %e, "failed to schedule nonce health job for nonce gap");
         }
 
         Some(NonceGapCheck {
@@ -946,13 +945,15 @@ where
         if evm_data.gas_limit.is_some() {
             return Ok(reason);
         }
-        let error = match self
-            .estimate_tx_gas_limit(&evm_data, &self.relayer().policies.get_evm_policy())
-            .await
+        // Leave time for the guarded failure write and any nonce repair.
+        let error = match tokio::time::timeout(
+            StdDuration::from_secs(2),
+            self.estimate_tx_gas_limit(&evm_data, &self.relayer().policies.get_evm_policy()),
+        )
+        .await
         {
-            Ok(_) => return Ok(reason),
-            Err(TransactionError::UnexpectedError(msg)) => msg,
-            Err(e) => e.to_string(),
+            Err(_) | Ok(Ok(_)) => return Ok(reason),
+            Ok(Err(error)) => error.to_string(),
         };
         Ok(Some(match reason {
             Some(reason) => format!("{reason} {error}"),
@@ -1434,6 +1435,10 @@ where
             return Ok(tx);
         }
 
+        // Ambiguous legacy sends and definite rejections still need receipt
+        // checks. A breaker or nonce hint alone cannot decide their outcome.
+        let held = super::receipt_only(&tx, &tx.network_data.get_evm_transaction_data()?);
+        let context = context.filter(|_| !held);
         // 1.1. Check if circuit breaker should force finalization
         // Skip circuit breaker for NOOP transactions - they're already safe (just clearing nonce)
         // and should be handled by normal status logic which will eventually resolve them.
@@ -1493,7 +1498,7 @@ where
         let nonce_used_seen = has_nonce_used_seen(&tx);
         // Continue the observation window on ordinary status jobs too.
         let mut receipt = None;
-        if has_recovery_hint || nonce_used_seen {
+        if !held && (has_recovery_hint || nonce_used_seen) {
             match self.reconcile_tx_nonce_state(&mut tx).await? {
                 NonceReconcile::Handled(recovered_tx) => return Ok(*recovered_tx),
                 NonceReconcile::Receipt(found) => receipt = Some(found),
@@ -1516,6 +1521,19 @@ where
             relayer_id = %tx.relayer_id,
             "transaction status check completed"
         );
+
+        if matches!(
+            status,
+            TransactionStatus::Sent | TransactionStatus::Submitted
+        ) {
+            if held {
+                return Ok(tx);
+            }
+            if super::refresh_required(&tx) {
+                self.send_noop_resubmit_job(&tx).await?;
+                return Ok(tx);
+            }
+        }
 
         // 2.1. Reload transaction from DB if status changed
         // This ensures we have fresh data if check_transaction_status triggered a recovery
@@ -1914,7 +1932,8 @@ where
         {
             return Ok(false);
         }
-        if tx.status == TransactionStatus::Sent
+        if super::receipt_only(tx, &evm_data)
+            || tx.status == TransactionStatus::Sent
             || !tx
                 .hashes
                 .iter()
@@ -4041,8 +4060,8 @@ pub(super) mod tests {
             assert!(!debounce.should_fire("relayer-2"));
         }
 
-        /// A second gap detection for the same relayer within the debounce TTL skips
-        /// resubmission both times but enqueues only one nonce-health job.
+        /// A failed enqueue releases the debounce immediately. A successful
+        /// retry suppresses duplicate health jobs without allowing resubmission.
         #[tokio::test]
         async fn issue818_nonce_health_debounce_produces_once_within_ttl() {
             use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4089,26 +4108,37 @@ pub(super) mod tests {
                 .job_producer
                 .expect_produce_relayer_health_check_job()
                 .returning(move |_, _| {
-                    health_calls_clone.fetch_add(1, Ordering::SeqCst);
-                    Box::pin(async { Ok(()) })
+                    let attempt = health_calls_clone.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async move {
+                        if attempt == 0 {
+                            return Err(crate::jobs::JobProducerError::QueueError(
+                                "unavailable".into(),
+                            ));
+                        }
+                        Ok(())
+                    })
                 });
 
             let evm_transaction = make_test_evm_relayer_transaction(relayer, mocks);
 
-            // First detection for this relayer: produces the health job.
+            // The first enqueue fails. The transaction still waits behind the gap.
+            let waiting = evm_transaction.handle_sent_state(tx.clone()).await.unwrap();
+            assert_eq!(waiting.status, TransactionStatus::Sent);
+            assert_eq!(health_calls.load(Ordering::SeqCst), 1);
+
+            // Immediate retry succeeds.
             let result1 = evm_transaction.handle_sent_state(tx.clone()).await.unwrap();
             assert_eq!(result1.status, TransactionStatus::Sent);
 
-            // Second detection immediately after, same relayer: debounced, no
-            // second job produced. Resubmit is still skipped in both cases —
-            // debounce only affects job *production*, not gap detection.
+            assert_eq!(health_calls.load(Ordering::SeqCst), 2);
+            // The next detection still skips resubmission and no longer enqueues.
             let result2 = evm_transaction.handle_sent_state(tx.clone()).await.unwrap();
             assert_eq!(result2.status, TransactionStatus::Sent);
 
             assert_eq!(
                 health_calls.load(Ordering::SeqCst),
-                1,
-                "nonce health job should be produced only once within the debounce TTL"
+                2,
+                "a successful enqueue must suppress duplicates within the debounce TTL"
             );
         }
     }

@@ -49,6 +49,21 @@ pub enum TransactionCounterError {
 pub trait TransactionCounterTrait {
     async fn get(&self, relayer_id: &str, address: &str) -> Result<Option<u64>, RepositoryError>;
 
+    /// Reserve only the observed chain head. A concurrent allocation or a
+    /// stale head must leave the counter unchanged. Never rewind a counter.
+    /// Returns `Ok(true)` after reserving the head or `Ok(false)` if the
+    /// counter is already ahead.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on nonce overflow or a repository failure.
+    async fn try_reserve_head(
+        &self,
+        relayer_id: &str,
+        address: &str,
+        head: u64,
+    ) -> Result<bool, RepositoryError>;
+
     async fn get_and_increment(
         &self,
         relayer_id: &str,
@@ -129,6 +144,18 @@ impl TransactionCounterTrait for TransactionCounterRepositoryStorage {
             TransactionCounterRepositoryStorage::Redis(counter) => {
                 counter.get(relayer_id, address).await
             }
+        }
+    }
+
+    async fn try_reserve_head(
+        &self,
+        relayer_id: &str,
+        address: &str,
+        head: u64,
+    ) -> Result<bool, RepositoryError> {
+        match self {
+            Self::InMemory(counter) => counter.try_reserve_head(relayer_id, address, head).await,
+            Self::Redis(counter) => counter.try_reserve_head(relayer_id, address, head).await,
         }
     }
 
@@ -225,6 +252,24 @@ impl TransactionCounterTrait for TransactionCounterRepositoryStorage {
 mod tests {
 
     use super::*;
+
+    #[tokio::test]
+    async fn only_one_prepare_can_reserve_a_given_head() {
+        let repo = TransactionCounterRepositoryStorage::new_in_memory();
+        let (first, second) = tokio::join!(
+            repo.try_reserve_head("r", "sender", 7),
+            repo.try_reserve_head("r", "sender", 7),
+        );
+        assert_ne!(first.unwrap(), second.unwrap());
+        assert!(!repo.try_reserve_head("r", "sender", 6).await.unwrap());
+        assert_eq!(repo.get("r", "sender").await.unwrap(), Some(8));
+        assert!(repo.try_reserve_head("r", "sender", 11).await.unwrap());
+        assert_eq!(repo.get("r", "sender").await.unwrap(), Some(12));
+        assert!(repo
+            .try_reserve_head("r", "sender", u64::MAX)
+            .await
+            .is_err());
+    }
 
     #[tokio::test]
     async fn test_in_memory_repository_creation() {

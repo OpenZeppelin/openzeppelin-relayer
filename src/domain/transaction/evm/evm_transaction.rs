@@ -12,8 +12,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     constants::{
-        matches_known_transaction, ALREADY_SUBMITTED_PATTERNS, DEFAULT_EVM_GAS_LIMIT_ESTIMATION,
-        DEFAULT_EVM_INCLUDE_REVERT_DATA, DEFAULT_EVM_STATUS_CHECK_RETRY_DELAY_SECONDS,
+        matches_known_transaction, ALREADY_SUBMITTED_PATTERNS, ARBITRUM_ONE_CHAIN_ID,
+        DEFAULT_EVM_GAS_LIMIT_ESTIMATION, DEFAULT_EVM_INCLUDE_REVERT_DATA,
+        DEFAULT_EVM_STATUS_CHECK_RETRY_DELAY_SECONDS, DEFAULT_GAS_LIMIT,
         EVM_MIN_AGE_FOR_RESUBMIT_SECONDS, GAS_LIMIT_BUFFER_MULTIPLIER, MAXIMUM_TX_PAYLOADS,
         MAX_NONCE_TOO_HIGH_RETRIES, NONCE_TOO_HIGH_PATTERNS,
     },
@@ -53,6 +54,16 @@ use crate::{
 
 use super::{status::truncate_revert_hex, PriceParams};
 
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct GasEstimationError(String);
+
+/// A nonce error does not grant a new gas refresh. Preserve the marker
+/// until this candidate is reconciled, even across restarts.
+fn nonce_error_reason(tx: &TransactionRepoModel, message: String) -> Option<String> {
+    (tx.status_reason.as_deref() != Some(super::NOOP_REFRESHED)).then_some(message)
+}
+
 /// Upper bound (in characters) on the provider error text kept from a failed gas
 /// estimate. The text is controlled by the RPC and ends up in `status_reason`.
 const MAX_ESTIMATION_ERROR_LEN: usize = 1024;
@@ -87,6 +98,8 @@ enum StoredSendOutcome {
     Known,
     Rejected(ProviderError),
     NoAnswer(Option<ProviderError>),
+    RefreshNoop,
+    Held,
 }
 
 impl StoredSendOutcome {
@@ -255,6 +268,15 @@ where
             .await?;
         let accepted = match self.provider.send_raw_transaction(raw_tx).await {
             Ok(_) => true,
+            Err(e) if super::is_arbitrum_gas_rejection(evm_tx_data.chain_id, &e) => {
+                let held = self.record_gas_rejection(&tx, &evm_tx_data, true).await?;
+                let outcome = if super::refresh_required(&held) {
+                    StoredSendOutcome::RefreshNoop
+                } else {
+                    StoredSendOutcome::Held
+                };
+                return Ok((held, outcome));
+            }
             Err(e) => {
                 let error_kind = Self::classify_submission_error(&e);
 
@@ -299,7 +321,7 @@ where
                         // Persist status_reason so the error is visible
                         let reason = format!("Nonce error during submission: {error_kind:?}");
                         let update = TransactionUpdateRequest {
-                            status_reason: Some(reason),
+                            status_reason: nonce_error_reason(&tx, reason),
                             ..Default::default()
                         };
                         match self.cas_update(&tx, update).await {
@@ -499,6 +521,7 @@ where
             TransactionUpdateRequest {
                 network_data: Some(NetworkTransactionData::Evm(data)),
                 hashes: Some(hashes),
+                status_reason: super::refresh_required(tx).then(|| super::NOOP_REFRESHED.into()),
                 // Later than the stored send, whatever this clock reads: the new
                 // bytes must look unsent.
                 priced_at: Some(timestamp_not_before(
@@ -639,7 +662,7 @@ where
                 nonce_too_high_retries: new_count,
                 ..tx.metadata.clone().unwrap_or_default()
             }),
-            status_reason: Some(format!("Nonce too high (attempt {new_count})")),
+            status_reason: nonce_error_reason(tx, format!("Nonce too high (attempt {new_count})")),
             ..Default::default()
         };
         match self.cas_update(tx, update).await {
@@ -936,6 +959,15 @@ where
         if !holds_unused_nonce(tx) {
             return;
         }
+        // A failed gap filler must not immediately enqueue its own replacement
+        // while funds are low. A later blocked request can request a debounced scan.
+        if tx.status == TransactionStatus::Failed
+            && tx.noop_count.is_some()
+            && tx.is_canceled != Some(true)
+            && matches!(&tx.network_data, NetworkTransactionData::Evm(data) if is_noop(data))
+        {
+            return;
+        }
         if let Err(e) = self.schedule_relayer_nonce_health_job(tx).await {
             error!(
                 tx_id = %tx.id,
@@ -1076,6 +1108,116 @@ where
         })
     }
 
+    /// Check again at the worker boundary. A submit or resubmit job can
+    /// already be queued when a status check puts a record on hold.
+    async fn defer_arbitrum_send(
+        &self,
+        tx: &TransactionRepoModel,
+        data: &EvmTransactionData,
+    ) -> Result<bool, TransactionError> {
+        if data.chain_id != ARBITRUM_ONE_CHAIN_ID {
+            return Ok(false);
+        }
+        if super::receipt_only(tx, data)
+            || (!is_noop(data) && !super::is_transaction_valid(&tx.created_at, &tx.valid_until))
+        {
+            return Ok(true);
+        }
+        let nonce = data.nonce.ok_or_else(|| {
+            TransactionError::UnexpectedError(
+                "Missing nonce for signed Arbitrum transaction".into(),
+            )
+        })?;
+        let next = self
+            .provider
+            .get_transaction_count(&self.relayer.address)
+            .await?;
+        if nonce < next {
+            self.schedule_nonce_recovery_status_check(tx, &SubmissionErrorKind::NonceTooLow)
+                .await?;
+        }
+        Ok(nonce != next)
+    }
+
+    async fn arbitrum_fee_viable(&self, price: &PriceParams) -> Result<bool, TransactionError> {
+        let block = self.provider.get_block_by_number().await?;
+        let base = block
+            .header
+            .base_fee_per_gas
+            .ok_or_else(|| TransactionError::UnexpectedError("Missing Arbitrum base fee".into()))?;
+        Ok(price
+            .max_fee_per_gas
+            .or(price.gas_price)
+            .is_some_and(|fee| {
+                fee >= u128::from(base)
+                    && fee
+                        <= self
+                            .relayer
+                            .policies
+                            .get_evm_policy()
+                            .gas_price_cap
+                            .unwrap_or(u128::MAX)
+            }))
+    }
+
+    /// A rejection says nothing about older hashes at this nonce. Keep them
+    /// visible to the receipt checker and never release the slot on this error.
+    async fn record_gas_rejection(
+        &self,
+        tx: &TransactionRepoModel,
+        data: &EvmTransactionData,
+        allow_refresh: bool,
+    ) -> Result<TransactionRepoModel, TransactionError> {
+        let refresh = allow_refresh
+            && is_noop(data)
+            && tx.noop_count.unwrap_or_default() > 0
+            && tx.hashes.len() <= 2 * MAXIMUM_TX_PAYLOADS
+            && tx.status_reason.as_deref() != Some(super::NOOP_REFRESHED);
+        let reason = if refresh {
+            super::NOOP_REFRESH_REQUIRED
+        } else {
+            super::INTRINSIC_GAS_HOLD
+        };
+        warn!(tx_id = %tx.id, relayer_id = %tx.relayer_id, reason);
+        self.cas_update(
+            tx,
+            TransactionUpdateRequest {
+                status_reason: Some(reason.into()),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    fn can_use_plain_limit(data: &EvmTransactionData, limit: u64) -> bool {
+        // Active 21k Arbitrum One NOOPs are receipt-only. Never create one.
+        (data.chain_id != ARBITRUM_ONE_CHAIN_ID || limit > DEFAULT_GAS_LIMIT)
+            && data.gas_limit.is_some_and(|current| limit < current)
+    }
+
+    /// A lower limit changes the total cost. Run every pricing and balance
+    /// check again, including the minimum balance reserve, before signing.
+    async fn checked_resubmission_price(
+        &self,
+        data: &EvmTransactionData,
+    ) -> Result<Option<PriceParams>, TransactionError> {
+        let arbitrum_one = data.chain_id == ARBITRUM_ONE_CHAIN_ID;
+        let price = self
+            .price_calculator
+            .calculate_bumped_gas_price(data, self.relayer(), is_noop(data) && !arbitrum_one)
+            .await?;
+        if arbitrum_one && !self.arbitrum_fee_viable(&price).await? {
+            return Ok(None);
+        }
+        if price.is_min_bumped != Some(true) {
+            warn!(relayer_id = %self.relayer().id, price_params = ?price,
+                "bumped gas price does not meet minimum requirement, skipping resubmission");
+            return Ok(None);
+        }
+        self.ensure_sufficient_balance(price.total_cost).await?;
+        Ok(Some(price))
+    }
+
     /// Estimates the gas limit for a transaction.
     ///
     /// # Arguments
@@ -1087,13 +1229,13 @@ where
         &self,
         evm_data: &EvmTransactionData,
         relayer_policy: &RelayerEvmPolicy,
-    ) -> Result<u64, TransactionError> {
+    ) -> Result<u64, GasEstimationError> {
         if !relayer_policy
             .gas_limit_estimation
             .unwrap_or(DEFAULT_EVM_GAS_LIMIT_ESTIMATION)
         {
             warn!("gas limit estimation is disabled for relayer");
-            return Err(TransactionError::UnexpectedError(
+            return Err(GasEstimationError(
                 "Gas limit estimation is disabled".to_string(),
             ));
         }
@@ -1103,7 +1245,7 @@ where
             let include_revert_data = relayer_policy
                 .include_revert_data
                 .unwrap_or(DEFAULT_EVM_INCLUDE_REVERT_DATA);
-            TransactionError::UnexpectedError(describe_estimation_error(&e, include_revert_data))
+            GasEstimationError(describe_estimation_error(&e, include_revert_data))
         })?;
 
         Ok(estimated_gas * GAS_LIMIT_BUFFER_MULTIPLIER / 100)
@@ -1159,7 +1301,19 @@ where
         let mut evm_data = tx.network_data.get_evm_transaction_data()?;
         let relayer = self.relayer();
 
-        if evm_data.gas_limit.is_none() {
+        // A queued gap filler can predate the current L1 data cost.
+        let gap_filler = evm_data.chain_id == ARBITRUM_ONE_CHAIN_ID
+            && tx.noop_count.unwrap_or_default() > 0
+            && evm_data.nonce.is_some()
+            && evm_data.raw.is_none()
+            && evm_data.signature.is_none()
+            && is_noop(&evm_data);
+        let mut plain_limit = None;
+        if gap_filler {
+            let estimate = super::estimate_arbitrum_noop_gas(&self.provider, &evm_data).await?;
+            evm_data.gas_limit = Some(estimate.buffered);
+            plain_limit = Some(estimate.plain);
+        } else if evm_data.gas_limit.is_none() {
             match self
                 .estimate_tx_gas_limit(&evm_data, &relayer.policies.get_evm_policy())
                 .await
@@ -1198,7 +1352,9 @@ where
                         error = ?estimation_error,
                         "failed to estimate gas limit, will retry"
                     );
-                    return Err(estimation_error);
+                    return Err(TransactionError::UnexpectedError(
+                        estimation_error.to_string(),
+                    ));
                 }
             }
         } else {
@@ -1231,8 +1387,11 @@ where
             }
         }
 
-        // set the gas price
-        let price_params: PriceParams = self
+        // A failed signing attempt can leave a reserved nonce and a stale quote.
+        if evm_data.nonce.is_some() {
+            clear_arbitrum_speed_quote(&mut evm_data);
+        }
+        let mut price_params: PriceParams = self
             .price_calculator
             .get_transaction_price_params(&evm_data, relayer)
             .await?;
@@ -1245,10 +1404,41 @@ where
         );
 
         // Validate the relayer has sufficient balance before consuming nonce and signing
-        if let Err(balance_error) = self
+        let mut balance_check = self
             .ensure_sufficient_balance(price_params.total_cost)
-            .await
+            .await;
+
+        // `make_noop` buffers an Arbitrum NOOP's gas estimate. If the relayer cannot
+        // afford the buffer, try the plain estimate. A user's self-transfer
+        // can have the same shape, so require a recorded NOOP conversion.
+        let mut noop_gas_limit = if gap_filler { evm_data.gas_limit } else { None };
+        if matches!(balance_check, Err(TransactionError::InsufficientBalance(_)))
+            && tx.noop_count.unwrap_or_default() > 0
+            && is_noop(&evm_data)
+            && (gap_filler || self.is_arbitrum_network(&tx).await)
         {
+            let estimate = match plain_limit {
+                Some(limit) => limit,
+                None => {
+                    super::estimate_arbitrum_noop_gas(&self.provider, &evm_data)
+                        .await?
+                        .plain
+                }
+            };
+            if Self::can_use_plain_limit(&evm_data, estimate) {
+                evm_data.gas_limit = Some(estimate);
+                price_params = self
+                    .price_calculator
+                    .get_transaction_price_params(&evm_data, relayer)
+                    .await?;
+                balance_check = self
+                    .ensure_sufficient_balance(price_params.total_cost)
+                    .await;
+                noop_gas_limit = Some(estimate);
+            }
+        }
+
+        if let Err(balance_error) = balance_check {
             // Only mark as Failed for actual insufficient balance, not RPC errors
             match &balance_error {
                 TransactionError::InsufficientBalance(_) => {
@@ -1277,6 +1467,23 @@ where
                     return Err(balance_error);
                 }
             }
+        }
+
+        // Do not reserve a second slot behind an outstanding Arbitrum One nonce.
+        // An already reserved slot must stay active while the fee is unusable.
+        if evm_data.chain_id == ARBITRUM_ONE_CHAIN_ID
+            && !self.arbitrum_fee_viable(&price_params).await?
+        {
+            if evm_data.nonce.is_some() {
+                return Ok(tx);
+            }
+            return self
+                .mark_transaction_as_failed(
+                    &tx,
+                    "Arbitrum gas price outside base fee and policy bounds".into(),
+                    "unusable Arbitrum fee before nonce allocation",
+                )
+                .await;
         }
 
         // Re-read after RPC work to shorten the nonce allocation race.
@@ -1315,11 +1522,36 @@ where
             tx
         } else {
             // Balance validation passed, proceed to increment nonce
-            let new_nonce = self
-                .transaction_counter_service
-                .get_and_increment(&self.relayer.id, &self.relayer.address)
-                .await
-                .map_err(|e| TransactionError::UnexpectedError(e.to_string()))?;
+            let arbitrum_one = evm_data.chain_id == ARBITRUM_ONE_CHAIN_ID;
+            let new_nonce = if arbitrum_one {
+                let head = self
+                    .provider
+                    .get_transaction_count(&relayer.address)
+                    .await?;
+                if !self
+                    .transaction_counter_service
+                    .try_reserve_head(&relayer.id, &relayer.address, head)
+                    .await?
+                {
+                    // A worker can stop between reservation and the presign write.
+                    // Check the primary before requesting a scan. An existing
+                    // owner must retain its slot, including receipt-only holds.
+                    let owner = self
+                        .transaction_repository()
+                        .find_by_nonce_on_primary(&tx.relayer_id, head)
+                        .await?;
+                    if owner.as_ref().is_none_or(holds_unused_nonce) {
+                        self.schedule_debounced_nonce_health(&tx).await?;
+                    }
+                    return Ok(tx);
+                }
+                head
+            } else {
+                self.transaction_counter_service
+                    .get_and_increment(&relayer.id, &relayer.address)
+                    .await
+                    .map_err(|e| TransactionError::UnexpectedError(e.to_string()))?
+            };
 
             debug!(nonce = new_nonce, "assigned new nonce to transaction");
 
@@ -1336,19 +1568,16 @@ where
             };
 
             match self.cas_update(&tx, presign_update).await {
-                Err(e) if e.is_concurrent_update_conflict() => {
-                    crate::metrics::NONCE_PRESIGN_CONFLICTS
-                        .with_label_values(&[tx.relayer_id.as_str(), "evm"])
-                        .inc();
-                    // No hint: no record holds the leaked nonce, and a hint
-                    // raises the counter to hint + 1 over an earlier rewind.
-                    let job = RelayerHealthCheck::nonce_health(tx.relayer_id.clone());
-                    // Best effort: the caller must still see the conflict.
-                    if let Err(enqueue_err) = self
-                        .job_producer
-                        .produce_relayer_health_check_job(job, None)
-                        .await
-                    {
+                Err(e) if e.is_concurrent_update_conflict() || arbitrum_one => {
+                    if e.is_concurrent_update_conflict() {
+                        crate::metrics::NONCE_PRESIGN_CONFLICTS
+                            .with_label_values(&[tx.relayer_id.as_str(), "evm"])
+                            .inc();
+                    }
+                    // The write may have committed before its reply was lost.
+                    // Use the pre-write record (no nonce hint) and let health
+                    // verify occupancy before any counter change.
+                    if let Err(enqueue_err) = self.schedule_relayer_nonce_health_job(&tx).await {
                         error!(
                             tx_id = %tx.id,
                             relayer_id = %tx.relayer_id,
@@ -1363,10 +1592,13 @@ where
         };
 
         // Apply price params for signing (recalculated on every attempt)
-        let updated_evm_data = tx_with_nonce
+        let mut updated_evm_data = tx_with_nonce
             .network_data
             .get_evm_transaction_data()?
             .with_price_params(price_params.clone());
+        if noop_gas_limit.is_some() {
+            updated_evm_data.gas_limit = noop_gas_limit;
+        }
 
         // Now sign the transaction - if this fails, we still have the tx with nonce saved
         let sig_result = self
@@ -1474,6 +1706,9 @@ where
             return Ok(tx);
         }
 
+        if super::refresh_required(&tx) || self.defer_arbitrum_send(&tx, &evm_tx_data).await? {
+            return Ok(tx);
+        }
         let (tx, outcome) = self.send_stored_payload(tx).await?;
         outcome.finish(tx)
     }
@@ -1529,7 +1764,7 @@ where
             return Ok(tx);
         }
 
-        let evm_data = tx.network_data.get_evm_transaction_data()?;
+        let mut evm_data = tx.network_data.get_evm_transaction_data()?;
 
         // A job queued before `valid_until` can run after it. Neither a resend nor a
         // repriced copy may broadcast an expired transaction; the status checker
@@ -1542,9 +1777,14 @@ where
         // Duplicate jobs must not sign again before the current price expires.
         // Saved bytes that no node accepted yet are sent again instead. Bytes
         // that do not describe the record (an older NOOP conversion) are unsigned.
+        let arbitrum_one = evm_data.chain_id == ARBITRUM_ONE_CHAIN_ID;
+        let refresh = arbitrum_one && super::refresh_required(&tx);
+        if self.defer_arbitrum_send(&tx, &evm_data).await? {
+            return Ok(tx);
+        }
         let signed = has_signed_payload(&evm_data);
         let resend_unsent = signed && is_unsent(&tx)?;
-        if signed && !self.should_resubmit(&tx).await? {
+        if signed && !refresh && !self.should_resubmit(&tx).await? {
             return if resend_unsent {
                 self.submit_transaction(tx).await
             } else {
@@ -1557,12 +1797,17 @@ where
         // node may have dropped them. The doubled cap leaves room for the
         // payloads of the transaction it replaced.
         if signed && is_noop(&evm_data) && tx.hashes.len() > 2 * MAXIMUM_TX_PAYLOADS {
+            if refresh {
+                return Ok(tx);
+            }
             let (tx, outcome) = self.send_stored_payload(tx).await?;
             return outcome.finish(tx);
         }
 
+        let previous_limit = evm_data.gas_limit.unwrap_or_default();
+        let mut plain_limit = None;
         let mut probed = false;
-        let tx = if resend_unsent {
+        let tx = if resend_unsent && !refresh {
             let network_model = self
                 .network_repository
                 .get_by_chain_id(NetworkType::Evm, evm_data.chain_id)
@@ -1583,12 +1828,30 @@ where
             } else {
                 let (released, outcome) = self.send_stored_payload(tx).await?;
                 match outcome {
+                    StoredSendOutcome::RefreshNoop => {
+                        probed = true;
+                        released
+                    }
                     StoredSendOutcome::Rejected(e) => {
                         warn!(
                             tx_id = %released.id,
                             error = %e,
                             "node rejected stored bytes, repricing"
                         );
+                        if network.is_arbitrum()
+                            && released.noop_count.unwrap_or_default() > 0
+                            && is_noop(&evm_data)
+                            && super::is_intrinsic_gas_rejection(&e)
+                        {
+                            let estimate =
+                                super::estimate_arbitrum_noop_gas(&self.provider, &evm_data)
+                                    .await?;
+                            if estimate.buffered <= previous_limit {
+                                return Err(e.into());
+                            }
+                            evm_data.gas_limit = Some(estimate.buffered);
+                            plain_limit = Some(estimate.plain);
+                        }
                         probed = true;
                         released
                     }
@@ -1599,27 +1862,45 @@ where
             tx
         };
 
-        let repriced = async {
-            // Calculate bumped gas price
-            // For noop transactions, force_bump=true to skip gas price cap and ensure bump succeeds
-            let bumped_price_params = self
-                .price_calculator
-                .calculate_bumped_gas_price(&evm_data, self.relayer(), is_noop(&evm_data))
-                .await?;
-
-            if !bumped_price_params.is_min_bumped.is_some_and(|b| b) {
-                warn!(
-                    tx_id = %tx.id,
-                    relayer_id = %tx.relayer_id,
-                    price_params = ?bumped_price_params,
-                    "bumped gas price does not meet minimum requirement, skipping resubmission"
-                );
-                return Ok(None);
+        let recorded_noop = is_noop(&evm_data) && tx.noop_count.unwrap_or_default() > 0;
+        if arbitrum_one && recorded_noop {
+            let estimate = super::estimate_arbitrum_noop_gas(&self.provider, &evm_data).await?;
+            if super::refresh_required(&tx) && estimate.buffered <= previous_limit {
+                return self.record_gas_rejection(&tx, &evm_data, false).await;
             }
-
-            // Validate the relayer has sufficient balance
-            self.ensure_sufficient_balance(bumped_price_params.total_cost)
-                .await?;
+            evm_data.gas_limit = Some(estimate.buffered);
+            plain_limit = Some(estimate.plain);
+        }
+        clear_arbitrum_speed_quote(&mut evm_data);
+        let repriced = async {
+            let price = match self.checked_resubmission_price(&evm_data).await {
+                Err(error @ TransactionError::InsufficientBalance(_)) if recorded_noop => {
+                    let limit = match plain_limit {
+                        Some(limit) => limit,
+                        // Cancellation and expiry can persist an unsigned, buffered
+                        // NOOP before this job runs. Never guess its plain cost.
+                        None if !signed && self.is_arbitrum_network(&tx).await => {
+                            super::estimate_arbitrum_noop_gas(&self.provider, &evm_data)
+                                .await?
+                                .plain
+                        }
+                        None => return Err(error),
+                    };
+                    // A signed candidate may already have been rejected at its
+                    // previous limit. Only unsigned conversions may go lower.
+                    if (signed && limit <= previous_limit)
+                        || !Self::can_use_plain_limit(&evm_data, limit)
+                    {
+                        return Err(error);
+                    }
+                    evm_data.gas_limit = Some(limit);
+                    self.checked_resubmission_price(&evm_data).await?
+                }
+                result => result?,
+            };
+            let Some(bumped_price_params) = price else {
+                return Ok(None);
+            };
 
             // Create new transaction data with bumped gas price
             let updated_evm_data = evm_data.with_price_params(bumped_price_params);
@@ -1640,9 +1921,11 @@ where
         // A probe in this job has just sent them.
         let final_evm_data = match repriced {
             Ok(Some(data)) => data,
-            Ok(None) if resend_unsent && !probed => return self.submit_transaction(tx).await,
+            Ok(None) if resend_unsent && !probed && !arbitrum_one => {
+                return self.submit_transaction(tx).await
+            }
             Ok(None) => return Ok(tx),
-            Err(e) if resend_unsent && !probed => {
+            Err(e) if resend_unsent && !probed && !arbitrum_one => {
                 warn!(
                     tx_id = %tx.id,
                     error = %e,
@@ -1670,6 +1953,9 @@ where
             Ok(_) => {
                 // Transaction resubmitted successfully with new pricing
                 true
+            }
+            Err(e) if super::is_arbitrum_gas_rejection(final_evm_data.chain_id, &e) => {
+                return self.record_gas_rejection(&tx, &final_evm_data, false).await;
             }
             Err(e) => {
                 let error_kind = Self::classify_submission_error(&e);
@@ -1782,6 +2068,13 @@ where
             Some("cancel_transaction"),
         )?;
 
+        if super::receipt_only(&tx, &tx.network_data.get_evm_transaction_data()?)
+            || super::refresh_required(&tx)
+        {
+            return Err(TransactionError::ValidationError(
+                "Reconcile the Arbitrum nonce before changing this transaction".into(),
+            ));
+        }
         // If the transaction is in Pending state, we can just update its status
         if tx.status == TransactionStatus::Pending {
             debug!("transaction is in pending state, updating status to canceled");
@@ -1854,6 +2147,13 @@ where
             ],
             Some("replace_transaction"),
         )?;
+        if super::receipt_only(&old_tx, &old_tx.network_data.get_evm_transaction_data()?)
+            || super::refresh_required(&old_tx)
+        {
+            return Err(TransactionError::ValidationError(
+                "Reconcile the Arbitrum nonce before changing this transaction".into(),
+            ));
+        }
         // A canceled Sent/Submitted record keeps its status until the NOOP mines.
         if old_tx.is_canceled == Some(true) {
             return Err(TransactionError::ValidationError(
@@ -1893,8 +2193,16 @@ where
             TransactionError::NetworkConfiguration(format!("Failed to convert network model: {e}"))
         })?;
 
-        // First, create updated EVM data without price parameters
-        let updated_evm_data = EvmTransactionData::for_replacement(&old_evm_data, &new_evm_request);
+        let mut updated_evm_data =
+            EvmTransactionData::for_replacement(&old_evm_data, &new_evm_request);
+        // The replacement builder inherits speed and drops fees. On Arbitrum One
+        // a later signing retry must never reprice an explicit replacement.
+        if old_evm_data.chain_id == ARBITRUM_ONE_CHAIN_ID && new_evm_request.speed.is_none() {
+            updated_evm_data.speed = None;
+            updated_evm_data.gas_price = new_evm_request.gas_price;
+            updated_evm_data.max_fee_per_gas = new_evm_request.max_fee_per_gas;
+            updated_evm_data.max_priority_fee_per_gas = new_evm_request.max_priority_fee_per_gas;
+        }
 
         // Nothing was broadcast for a Pending record, so there is nothing to outbid
         let skip_min_bump = network.lacks_mempool() || old_tx.status == TransactionStatus::Pending;
@@ -1909,6 +2217,13 @@ where
         )
         .await?;
 
+        if old_evm_data.chain_id == ARBITRUM_ONE_CHAIN_ID
+            && !self.arbitrum_fee_viable(&price_params).await?
+        {
+            return Err(TransactionError::ValidationError(
+                "Arbitrum replacement fee outside base fee and policy bounds".into(),
+            ));
+        }
         debug!(price_params = ?price_params, "replacement price params");
 
         // Apply the calculated price parameters to the updated EVM data
@@ -2010,25 +2325,24 @@ pub type DefaultEvmTransaction = EvmRelayerTransaction<
     TransactionCounterRepositoryStorage,
     PriceCalculator<EvmGasPriceService<EvmProvider>>,
 >;
+
+/// Stored fees take precedence over speed in the calculator. Discard only
+/// derived quotes on the working copy, preserving user-specified fees.
+fn clear_arbitrum_speed_quote(data: &mut EvmTransactionData) {
+    if data.chain_id == ARBITRUM_ONE_CHAIN_ID && data.speed.is_some() {
+        data.gas_price = None;
+        data.max_fee_per_gas = None;
+        data.max_priority_fee_per_gas = None;
+    }
+}
+
 /// A final record that was never sent but holds a nonce leaves a gap.
-///
-/// A failed gap-fill NOOP is skipped: healing it creates the next NOOP at the
-/// same nonce, which fails the same way (for example, while the relayer has no
-/// funds). The gap-ahead detector catches the gap later.
 fn holds_unused_nonce(tx: &TransactionRepoModel) -> bool {
-    let Ok(data) = tx.network_data.get_evm_transaction_data() else {
-        return false;
-    };
-    let failed_gap_fill_noop = tx.status == TransactionStatus::Failed
-        && tx.noop_count.is_some()
-        && tx.is_canceled != Some(true)
-        && is_noop(&data);
     matches!(
         tx.status,
         TransactionStatus::Failed | TransactionStatus::Canceled
-    ) && !failed_gap_fill_noop
-        && tx.sent_at.is_none()
-        && data.nonce.is_some()
+    ) && tx.sent_at.is_none()
+        && matches!(&tx.network_data, NetworkTransactionData::Evm(data) if data.nonce.is_some())
 }
 
 #[cfg(test)]
@@ -2592,6 +2906,167 @@ mod tests {
             "Status reason should contain insufficient balance error, got: {:?}",
             updated_tx.status_reason
         );
+    }
+
+    /// Prepares an Arbitrum self-transfer whose gas limit is the buffered estimate
+    /// (38_500 for an estimate of 35_000), at 1 gwei. Returns the prepared transaction
+    /// and the gas limit it was signed with.
+    async fn prepare_arbitrum_self_transfer(
+        balance_gwei: u64,
+        noop_count: Option<u32>,
+    ) -> (TransactionRepoModel, Option<u64>) {
+        let mut mock_transaction = MockTransactionRepository::new();
+        let mut mock_provider = MockEvmProviderTrait::new();
+        let mut mock_signer = MockSigner::new();
+        let mut mock_job_producer = MockJobProducerTrait::new();
+        let mut mock_price_calculator = MockPriceCalculator::new();
+
+        let relayer = create_test_relayer_with_policy(RelayerEvmPolicy {
+            min_balance: Some(0),
+            ..Default::default()
+        });
+        let mut test_tx = create_test_transaction();
+        test_tx.noop_count = noop_count;
+        let mut evm_data = test_tx.network_data.get_evm_transaction_data().unwrap();
+        evm_data.value = U256::ZERO;
+        evm_data.data = Some("0x".to_string());
+        evm_data.to = Some(evm_data.from.clone());
+        evm_data.speed = Some(Speed::Fast);
+        evm_data.gas_price = None;
+        evm_data.gas_limit = Some(38_500);
+        evm_data.nonce = Some(7);
+        test_tx.network_data = NetworkTransactionData::Evm(evm_data);
+
+        mock_price_calculator
+            .expect_get_transaction_price_params()
+            .returning(|data, _| {
+                Ok(PriceParams {
+                    gas_price: Some(1_000_000_000),
+                    max_fee_per_gas: None,
+                    max_priority_fee_per_gas: None,
+                    is_min_bumped: None,
+                    extra_fee: None,
+                    total_cost: U256::from(data.gas_limit.unwrap()) * U256::from(1_000_000_000u64),
+                })
+            });
+
+        mock_provider.expect_get_balance().returning(move |_| {
+            Box::pin(ready(Ok(
+                U256::from(balance_gwei) * U256::from(1_000_000_000u64)
+            )))
+        });
+        mock_provider
+            .expect_estimate_gas()
+            .returning(|_| Box::pin(ready(Ok(35_000))));
+        mock_provider.expect_get_block_by_number().returning(|| {
+            Box::pin(async {
+                use alloy::{network::AnyRpcBlock, rpc::types::Block};
+                let mut block: Block = Block::default();
+                block.header.gas_limit = 30_000_000u64;
+                Ok(AnyRpcBlock::from(block))
+            })
+        });
+
+        let signed_gas_limit = Arc::new(std::sync::Mutex::new(None));
+        let signed_gas_limit_clone = signed_gas_limit.clone();
+        mock_signer
+            .expect_sign_transaction()
+            .returning(move |data| {
+                *signed_gas_limit_clone.lock().unwrap() =
+                    data.get_evm_transaction_data().unwrap().gas_limit;
+                Box::pin(ready(Ok(
+                    crate::domain::relayer::SignTransactionResponse::Evm(
+                        crate::domain::relayer::SignTransactionResponseEvm {
+                            hash: "0xtx_hash".to_string(),
+                            signature: crate::models::EvmTransactionDataSignature {
+                                r: "r".to_string(),
+                                s: "s".to_string(),
+                                v: 1,
+                                sig: "0xsignature".to_string(),
+                            },
+                            raw: vec![1, 2, 3],
+                        },
+                    ),
+                )))
+            });
+
+        let fresh_tx = test_tx.clone();
+        mock_transaction
+            .expect_get_by_id_on_primary()
+            .returning(move |_| Ok(fresh_tx.clone()));
+        let test_tx_clone = test_tx.clone();
+        mock_transaction
+            .expect_partial_update_if_version()
+            .returning(move |_, _, update| {
+                let mut updated_tx = test_tx_clone.clone();
+                updated_tx.apply_partial_update(update);
+                Ok(updated_tx)
+            });
+
+        mock_job_producer
+            .expect_produce_submit_transaction_job()
+            .returning(|_, _| Box::pin(ready(Ok(()))));
+        mock_job_producer
+            .expect_produce_send_notification_job()
+            .returning(|_, _| Box::pin(ready(Ok(()))));
+        // A failed NOOP releases its nonce, which queues a nonce health check
+        mock_job_producer
+            .expect_produce_relayer_health_check_job()
+            .returning(|_, _| Box::pin(ready(Ok(()))));
+
+        let evm_transaction = EvmRelayerTransaction {
+            relayer,
+            provider: mock_provider,
+            relayer_repository: Arc::new(MockRelayerRepository::new()),
+            network_repository: Arc::new(arbitrum_mock_network()),
+            transaction_repository: Arc::new(mock_transaction),
+            transaction_counter_service: Arc::new(MockTransactionCounterTrait::new()),
+            job_producer: Arc::new(mock_job_producer),
+            price_calculator: mock_price_calculator,
+            signer: mock_signer,
+        };
+
+        let prepared = evm_transaction.prepare_transaction(test_tx).await.unwrap();
+        let signed = *signed_gas_limit.lock().unwrap();
+        (prepared, signed)
+    }
+
+    #[tokio::test]
+    async fn test_prepare_arbitrum_noop_keeps_affordable_buffer() {
+        let (tx, signed_gas_limit) = prepare_arbitrum_self_transfer(38_500, Some(1)).await;
+        assert_eq!(tx.status, TransactionStatus::Sent);
+        assert_eq!(signed_gas_limit, Some(38_500));
+    }
+
+    #[tokio::test]
+    async fn test_prepare_arbitrum_noop_falls_back_to_estimate_when_buffer_unaffordable() {
+        let (tx, signed_gas_limit) = prepare_arbitrum_self_transfer(36_000, Some(1)).await;
+        assert_eq!(tx.status, TransactionStatus::Sent);
+        assert_eq!(signed_gas_limit, Some(35_000));
+    }
+
+    #[tokio::test]
+    async fn test_prepare_arbitrum_self_transfer_preserves_explicit_gas_limit() {
+        // The balance covers 35,000 gas, but the caller requested 38,500.
+        for count in [None, Some(0)] {
+            let (tx, signed) = prepare_arbitrum_self_transfer(36_000, count).await;
+            assert_eq!(tx.status, TransactionStatus::Failed);
+            assert_eq!(signed, None);
+            assert_eq!(
+                tx.network_data
+                    .get_evm_transaction_data()
+                    .unwrap()
+                    .gas_limit,
+                Some(38_500)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_prepare_arbitrum_noop_fails_when_estimate_unaffordable() {
+        let (tx, signed_gas_limit) = prepare_arbitrum_self_transfer(30_000, Some(1)).await;
+        assert_eq!(tx.status, TransactionStatus::Failed);
+        assert_eq!(signed_gas_limit, None);
     }
 
     #[tokio::test]
@@ -3429,11 +3904,10 @@ mod tests {
             .estimate_tx_gas_limit(&evm_data, &relayer.policies.get_evm_policy())
             .await;
 
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            TransactionError::UnexpectedError(_)
-        ));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Gas limit estimation is disabled"
+        );
     }
 
     #[tokio::test]
@@ -3556,11 +4030,7 @@ mod tests {
             .estimate_tx_gas_limit(&evm_data, &relayer.policies.get_evm_policy())
             .await;
 
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            TransactionError::UnexpectedError(_)
-        ));
+        assert!(result.unwrap_err().to_string().contains("RPC error"));
     }
 
     #[tokio::test]
