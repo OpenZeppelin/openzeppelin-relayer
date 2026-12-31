@@ -133,16 +133,14 @@ impl Harness {
         rollup: bool,
         pause_sign: Option<(Arc<Notify>, Arc<Notify>)>,
     ) -> Self {
-        Self::with_policy(initial, rollup, pause_sign, RelayerEvmPolicy::default()).await
-    }
-    async fn with_policy(
-        initial: TransactionRepoModel,
-        rollup: bool,
-        pause_sign: Option<(Arc<Notify>, Arc<Notify>)>,
-        policy: RelayerEvmPolicy,
-    ) -> Self {
-        let repo = Arc::new(InMemoryTransactionRepository::new());
-        Self::with_pricing(initial, rollup, pause_sign, policy, None, repo).await
+        Self::with_pricing(
+            initial,
+            rollup,
+            pause_sign,
+            RelayerEvmPolicy::default(),
+            None,
+        )
+        .await
     }
 
     async fn with_pricing(
@@ -151,8 +149,8 @@ impl Harness {
         pause_sign: Option<(Arc<Notify>, Arc<Notify>)>,
         policy: RelayerEvmPolicy,
         calculator: Option<MockPriceCalculatorTrait>,
-        repo: Arc<InMemoryTransactionRepository>,
     ) -> Self {
+        let repo = Arc::new(InMemoryTransactionRepository::new());
         let relayer_id = initial.relayer_id.clone();
         repo.create(initial).await.unwrap();
         let counter = Arc::new(InMemoryTransactionCounter::new());
@@ -471,7 +469,16 @@ impl Harness {
         network
             .expect_get_by_name()
             .returning(move |_, _| Ok(Some(model())));
-        let mut calc = calculator.unwrap_or_else(MockPriceCalculatorTrait::new);
+        let mut calc = calculator.unwrap_or_else(|| {
+            let mut calc = MockPriceCalculatorTrait::new();
+            let e = events.clone();
+            calc.expect_get_transaction_price_params()
+                .returning(move |_, _| {
+                    let market = e.lock().unwrap().market.clone().unwrap_or_else(price);
+                    Box::pin(async move { Ok(market) })
+                });
+            calc
+        });
         let e = events.clone();
         calc.expect_calculate_bumped_gas_price()
             .returning(move |data, _, force| {
@@ -499,12 +506,6 @@ impl Harness {
                         ..price()
                     })
                 })
-            });
-        let e = events.clone();
-        calc.expect_get_transaction_price_params()
-            .returning(move |_, _| {
-                let market = e.lock().unwrap().market.clone().unwrap_or_else(price);
-                Box::pin(async move { Ok(market) })
             });
         let worker = Worker::new(
             RelayerRepoModel {
@@ -1110,7 +1111,7 @@ async fn replace_of_pending_near_cap_uses_market_price() {
                 gas_price_cap: Some(100 * GWEI),
                 ..Default::default()
             };
-            let h = Harness::with_policy(initial, false, None, policy).await;
+            let h = Harness::with_pricing(initial, false, None, policy, None).await;
             h.events.lock().unwrap().market = Some(market.clone());
 
             let result = h
@@ -3034,7 +3035,7 @@ async fn arbitrum_presign_retry_refreshes_only_speed_quotes_at_the_reserved_nonc
             eip1559_pricing: Some(!legacy),
             ..Default::default()
         };
-        let h = Harness::with_pricing(record, true, None, policy, Some(calc), Arc::new(InMemoryTransactionRepository::new())).await;
+        let h = Harness::with_pricing(record, true, None, policy, Some(calc)).await;
         if !speed {
             // A replacement may switch from speed pricing to an explicit fee.
             // Its new limit, not the old 21,000, determines affordability.

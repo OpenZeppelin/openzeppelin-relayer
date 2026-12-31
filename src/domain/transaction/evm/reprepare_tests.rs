@@ -513,6 +513,71 @@ async fn duplicate_before_presign_uses_fresh_record() {
 }
 
 #[tokio::test]
+async fn pending_timeout_with_nonce_heals() {
+    let repo = Arc::new(InMemoryTransactionRepository::new());
+    let jobs = Jobs::default();
+    let tx = pending_tx(Some(7), Duration::seconds(125));
+    repo.create(tx.clone()).await.unwrap();
+    let e = evm(
+        repo.clone(),
+        Arc::new(InMemoryTransactionCounter::new()),
+        block_ok(),
+        MockSigner::new(),
+        &jobs,
+    );
+
+    let r = e.handle_pending_state(tx).await.unwrap();
+
+    assert_eq!(r.status, TransactionStatus::Failed);
+    assert_eq!(
+        stored(&repo).await.1,
+        Some(7),
+        "Failed record keeps nonce 7"
+    );
+    assert_eq!(
+        *jobs.health_hints.lock().unwrap(),
+        vec![Some("7".to_string())]
+    );
+    assert_eq!(jobs.request.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn stalled_diagnostic_does_not_block_failure_or_nonce_repair() {
+    let repo = Arc::new(InMemoryTransactionRepository::new());
+    let jobs = Jobs::default();
+    let mut tx = pending_tx(Some(7), Duration::seconds(125));
+    if let NetworkTransactionData::Evm(ref mut data) = tx.network_data {
+        data.gas_limit = None;
+    }
+    repo.create(tx.clone()).await.unwrap();
+    let mut provider = block_ok();
+    provider
+        .expect_estimate_gas()
+        .times(1)
+        .returning(|_| Box::pin(std::future::pending()));
+    let worker = evm(
+        repo,
+        Arc::new(InMemoryTransactionCounter::new()),
+        provider,
+        MockSigner::new(),
+        &jobs,
+    );
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        worker.handle_pending_state(tx),
+    )
+    .await
+    .expect("diagnostic blocked the status write")
+    .unwrap();
+    assert_eq!(result.status, TransactionStatus::Failed);
+    assert!(result.status_reason.unwrap().contains("Pending state"));
+    assert_eq!(
+        *jobs.health_hints.lock().unwrap(),
+        vec![Some("7".to_string())]
+    );
+}
+
+#[tokio::test]
 async fn counter_failure_leaves_pending_transaction_unsigned_without_nonce() {
     let repo = Arc::new(InMemoryTransactionRepository::new());
     let tx = repo
@@ -578,35 +643,6 @@ async fn estimation_diagnostic_stands_alone_without_a_prior_reason() {
             crate::services::provider::ProviderError::Timeout
         )
     );
-}
-
-#[tokio::test]
-async fn pending_timeout_with_nonce_heals() {
-    let repo = Arc::new(InMemoryTransactionRepository::new());
-    let jobs = Jobs::default();
-    let tx = pending_tx(Some(7), Duration::seconds(125));
-    repo.create(tx.clone()).await.unwrap();
-    let e = evm(
-        repo.clone(),
-        Arc::new(InMemoryTransactionCounter::new()),
-        block_ok(),
-        MockSigner::new(),
-        &jobs,
-    );
-
-    let r = e.handle_pending_state(tx).await.unwrap();
-
-    assert_eq!(r.status, TransactionStatus::Failed);
-    assert_eq!(
-        stored(&repo).await.1,
-        Some(7),
-        "Failed record keeps nonce 7"
-    );
-    assert_eq!(
-        *jobs.health_hints.lock().unwrap(),
-        vec![Some("7".to_string())]
-    );
-    assert_eq!(jobs.request.load(Ordering::SeqCst), 0);
 }
 
 /// The timeout must show why the transaction was never prepared.

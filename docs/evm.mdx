@@ -135,17 +135,11 @@ Enable or disable automatic gas limit estimation:
 
 When disabled, gas limits must be provided explicitly in transaction requests.
 
-When a request has no gas limit, the relayer calls the RPC `eth_estimateGas` method and increases the result by 10% as a safety buffer.
+With estimation enabled, the relayer calls `eth_estimateGas` for requests without a gas limit and adds a 10% buffer.
 
-If the estimation fails, the relayer does not send the transaction. It stays `pending` while the relayer retries, and is marked `failed` if it cannot be prepared within about 2 minutes. The `status_reason` then includes the estimation error, such as the revert reason. This also applies to calls that would revert, because they cannot be estimated. If the relayer balance cannot cover the transaction value, the transaction is marked `failed` immediately. To skip estimation, set `gas_limit` in the request.
+If estimation fails, the request stays `pending`. The relayer retries preparation without assigning a new nonce or signing the transaction. If the balance cannot cover the transaction value while preserving the configured `min_balance` reserve, the relayer marks the request `failed` immediately. Otherwise, preparation times out after about two minutes. At timeout the relayer allows up to two seconds for a diagnostic estimate. If it returns an error, the relayer includes it in `status_reason`.
 
-Set an explicit `gas_limit` for a call that depends on an earlier transaction, such as a `transferFrom` after an `approve`. Until the earlier transaction is mined, the estimate can fail, and requests sent later can take the lower nonces.
-
-<Callout>
-
-For advanced users working with complex transactions or custom contracts, it is recommended to include an explicit `gas_limit` parameter in the transaction request to ensure optimal gas usage and avoid estimation errors.
-
-</Callout>
+A call that depends on an earlier transaction, such as a `transferFrom` after an `approve`, may fail estimation until that transaction is mined. Later requests can receive lower nonces while this call is pending. An explicit `gas_limit` skips estimation, so a reverting call can still consume gas on-chain.
 
 #### Arbitrum delivery
 

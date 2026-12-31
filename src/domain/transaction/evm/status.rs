@@ -945,13 +945,15 @@ where
         if evm_data.gas_limit.is_some() {
             return Ok(reason);
         }
-        let error = match self
-            .estimate_tx_gas_limit(&evm_data, &self.relayer().policies.get_evm_policy())
-            .await
+        // Leave time for the guarded failure write and any nonce repair.
+        let error = match tokio::time::timeout(
+            StdDuration::from_secs(2),
+            self.estimate_tx_gas_limit(&evm_data, &self.relayer().policies.get_evm_policy()),
+        )
+        .await
         {
-            Ok(_) => return Ok(reason),
-            Err(TransactionError::UnexpectedError(msg)) => msg,
-            Err(e) => e.to_string(),
+            Err(_) | Ok(Ok(_)) => return Ok(reason),
+            Ok(Err(error)) => error.to_string(),
         };
         Ok(Some(match reason {
             Some(reason) => format!("{reason} {error}"),

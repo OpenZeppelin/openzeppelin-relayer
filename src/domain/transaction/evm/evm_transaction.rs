@@ -10,11 +10,11 @@ use eyre::Result;
 use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
-use crate::constants::{ARBITRUM_ONE_CHAIN_ID, DEFAULT_GAS_LIMIT};
 use crate::{
     constants::{
-        matches_known_transaction, ALREADY_SUBMITTED_PATTERNS, DEFAULT_EVM_GAS_LIMIT_ESTIMATION,
-        DEFAULT_EVM_INCLUDE_REVERT_DATA, DEFAULT_EVM_STATUS_CHECK_RETRY_DELAY_SECONDS,
+        matches_known_transaction, ALREADY_SUBMITTED_PATTERNS, ARBITRUM_ONE_CHAIN_ID,
+        DEFAULT_EVM_GAS_LIMIT_ESTIMATION, DEFAULT_EVM_INCLUDE_REVERT_DATA,
+        DEFAULT_EVM_STATUS_CHECK_RETRY_DELAY_SECONDS, DEFAULT_GAS_LIMIT,
         EVM_MIN_AGE_FOR_RESUBMIT_SECONDS, GAS_LIMIT_BUFFER_MULTIPLIER, MAXIMUM_TX_PAYLOADS,
         MAX_NONCE_TOO_HIGH_RETRIES, NONCE_TOO_HIGH_PATTERNS,
     },
@@ -53,6 +53,16 @@ use crate::{
 };
 
 use super::{status::truncate_revert_hex, PriceParams};
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct GasEstimationError(String);
+
+/// A nonce error does not grant a new gas refresh. Preserve the marker
+/// until this candidate is reconciled, even across restarts.
+fn nonce_error_reason(tx: &TransactionRepoModel, message: String) -> Option<String> {
+    (tx.status_reason.as_deref() != Some(super::NOOP_REFRESHED)).then_some(message)
+}
 
 /// Upper bound (in characters) on the provider error text kept from a failed gas
 /// estimate. The text is controlled by the RPC and ends up in `status_reason`.
@@ -1219,13 +1229,13 @@ where
         &self,
         evm_data: &EvmTransactionData,
         relayer_policy: &RelayerEvmPolicy,
-    ) -> Result<u64, TransactionError> {
+    ) -> Result<u64, GasEstimationError> {
         if !relayer_policy
             .gas_limit_estimation
             .unwrap_or(DEFAULT_EVM_GAS_LIMIT_ESTIMATION)
         {
             warn!("gas limit estimation is disabled for relayer");
-            return Err(TransactionError::UnexpectedError(
+            return Err(GasEstimationError(
                 "Gas limit estimation is disabled".to_string(),
             ));
         }
@@ -1235,7 +1245,7 @@ where
             let include_revert_data = relayer_policy
                 .include_revert_data
                 .unwrap_or(DEFAULT_EVM_INCLUDE_REVERT_DATA);
-            TransactionError::UnexpectedError(describe_estimation_error(&e, include_revert_data))
+            GasEstimationError(describe_estimation_error(&e, include_revert_data))
         })?;
 
         Ok(estimated_gas * GAS_LIMIT_BUFFER_MULTIPLIER / 100)
@@ -1342,7 +1352,9 @@ where
                         error = ?estimation_error,
                         "failed to estimate gas limit, will retry"
                     );
-                    return Err(estimation_error);
+                    return Err(TransactionError::UnexpectedError(
+                        estimation_error.to_string(),
+                    ));
                 }
             }
         } else {
@@ -2313,12 +2325,6 @@ pub type DefaultEvmTransaction = EvmRelayerTransaction<
     TransactionCounterRepositoryStorage,
     PriceCalculator<EvmGasPriceService<EvmProvider>>,
 >;
-
-/// A nonce error does not grant a new gas refresh. Preserve the marker
-/// until this candidate is reconciled, even across restarts.
-fn nonce_error_reason(tx: &TransactionRepoModel, message: String) -> Option<String> {
-    (tx.status_reason.as_deref() != Some(super::NOOP_REFRESHED)).then_some(message)
-}
 
 /// Stored fees take precedence over speed in the calculator. Discard only
 /// derived quotes on the working copy, preserving user-specified fees.
@@ -3898,11 +3904,10 @@ mod tests {
             .estimate_tx_gas_limit(&evm_data, &relayer.policies.get_evm_policy())
             .await;
 
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            TransactionError::UnexpectedError(_)
-        ));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Gas limit estimation is disabled"
+        );
     }
 
     #[tokio::test]
@@ -4025,11 +4030,7 @@ mod tests {
             .estimate_tx_gas_limit(&evm_data, &relayer.policies.get_evm_policy())
             .await;
 
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            TransactionError::UnexpectedError(_)
-        ));
+        assert!(result.unwrap_err().to_string().contains("RPC error"));
     }
 
     #[tokio::test]
