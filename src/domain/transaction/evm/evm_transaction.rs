@@ -2192,13 +2192,16 @@ where
             updated_evm_data.max_priority_fee_per_gas = new_evm_request.max_priority_fee_per_gas;
         }
 
+        // Nothing was broadcast for a Pending record, so there is nothing to outbid
+        let skip_min_bump = network.lacks_mempool() || old_tx.status == TransactionStatus::Pending;
+
         // Then determine pricing strategy and calculate price parameters using the updated data
         let price_params = super::replacement::determine_replacement_pricing(
             &old_evm_data,
             &updated_evm_data,
             self.relayer(),
             &self.price_calculator,
-            network.lacks_mempool(),
+            skip_min_bump,
         )
         .await?;
 

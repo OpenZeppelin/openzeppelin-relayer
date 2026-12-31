@@ -1079,6 +1079,67 @@ async fn replace_of_pending_saves_request_without_signing() {
     assert!(events.signs.is_empty() && events.sent.is_empty() && events.jobs.is_empty());
 }
 
+/// Nothing was broadcast for a Pending record, so its replacement takes the market
+/// price even when a minimum bump would not fit under the cap.
+#[tokio::test]
+async fn replace_of_pending_near_cap_uses_market_price() {
+    const GWEI: u128 = 1_000_000_000;
+    for legacy in [true, false] {
+        for status in [TransactionStatus::Pending, TransactionStatus::Submitted] {
+            let mut initial = tx(status.clone());
+            let mut data = initial.network_data.get_evm_transaction_data().unwrap();
+            let mut market = price();
+            if legacy {
+                data.gas_price = Some(95 * GWEI);
+                market.gas_price = Some(80 * GWEI);
+            } else {
+                data.gas_price = None;
+                data.max_fee_per_gas = Some(95 * GWEI);
+                data.max_priority_fee_per_gas = Some(2 * GWEI);
+                market.gas_price = None;
+                market.max_fee_per_gas = Some(80 * GWEI);
+                market.max_priority_fee_per_gas = Some(GWEI);
+            }
+            if status == TransactionStatus::Pending {
+                (data.nonce, data.hash, data.raw) = (None, None, None);
+                (initial.hashes, initial.priced_at) = (vec![], None);
+            }
+            initial.network_data = NetworkTransactionData::Evm(data);
+
+            let policy = RelayerEvmPolicy {
+                gas_price_cap: Some(100 * GWEI),
+                ..Default::default()
+            };
+            let h = Harness::with_policy(initial, false, None, policy).await;
+            h.events.lock().unwrap().market = Some(market.clone());
+
+            let result = h
+                .worker
+                .replace_transaction(h.stored().await, replacement())
+                .await;
+            if status == TransactionStatus::Pending {
+                let data = result
+                    .unwrap()
+                    .network_data
+                    .get_evm_transaction_data()
+                    .unwrap();
+                assert_eq!(data.gas_price, market.gas_price);
+                assert_eq!(data.max_fee_per_gas, market.max_fee_per_gas);
+                assert_eq!(
+                    data.max_priority_fee_per_gas,
+                    market.max_priority_fee_per_gas
+                );
+            } else {
+                // A broadcast transaction still needs the bump, which the cap rules out
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("exceeds gas price cap"));
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn canceled_submitted_transaction_ends_by_original_receipt() {
     let h = Harness::new(tx(TransactionStatus::Submitted), false, None).await;
