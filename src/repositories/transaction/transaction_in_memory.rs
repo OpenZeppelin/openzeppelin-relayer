@@ -3154,16 +3154,17 @@ mod tests {
     #[tokio::test]
     async fn recovery_slot_claims_once_within_ttl_and_reclaims_after_expiry() {
         let repo = InMemoryTransactionRepository::new();
+        let past = Instant::now();
 
         let token = repo
-            .try_claim_recovery_slot("tx-1:scope", 40)
+            .try_claim_recovery_slot("tx-1:scope", 60_000)
             .await
             .unwrap()
             .expect("first claim must succeed");
         assert!(!token.is_empty());
 
         assert_eq!(
-            repo.try_claim_recovery_slot("tx-1:scope", 40)
+            repo.try_claim_recovery_slot("tx-1:scope", 60_000)
                 .await
                 .unwrap(),
             None,
@@ -3172,14 +3173,26 @@ mod tests {
 
         // A different key/scope is independent.
         assert!(repo
-            .try_claim_recovery_slot("tx-1:next-scope", 40)
+            .try_claim_recovery_slot("tx-1:next-scope", 60_000)
             .await
             .unwrap()
             .is_some());
 
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Expire only the target slot deterministically without relying on a short wall-clock TTL.
+        {
+            let mut slots = repo.recovery_slots.lock().unwrap();
+            let entry = slots.get_mut("tx-1:scope").expect("slot must exist");
+            entry.1 = past;
+        }
+        assert_eq!(
+            repo.try_claim_recovery_slot("tx-1:next-scope", 60_000)
+                .await
+                .unwrap(),
+            None,
+            "unexpired sibling scope must remain locked"
+        );
         assert!(
-            repo.try_claim_recovery_slot("tx-1:scope", 40)
+            repo.try_claim_recovery_slot("tx-1:scope", 60_000)
                 .await
                 .unwrap()
                 .is_some(),

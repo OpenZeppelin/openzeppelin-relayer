@@ -6102,15 +6102,16 @@ mod tests {
     async fn test_recovery_slot_claim_blocks_until_expiry_and_checks_token() {
         let repo = setup_test_repo().await;
         let key = format!("tx-recovery-{}", Uuid::new_v4());
+        let redis_key = repo.tx_recovery_slot_key(&key);
 
         let _token = repo
-            .try_claim_recovery_slot(&key, 80)
+            .try_claim_recovery_slot(&key, 60_000)
             .await
             .unwrap()
             .expect("first claim must succeed");
 
         assert_eq!(
-            repo.try_claim_recovery_slot(&key, 80).await.unwrap(),
+            repo.try_claim_recovery_slot(&key, 60_000).await.unwrap(),
             None,
             "second claim within TTL must be rejected"
         );
@@ -6122,10 +6123,34 @@ mod tests {
                 .unwrap(),
             "mismatched token must not release the slot"
         );
-        assert_eq!(repo.try_claim_recovery_slot(&key, 80).await.unwrap(), None);
+        assert_eq!(
+            repo.try_claim_recovery_slot(&key, 60_000).await.unwrap(),
+            None
+        );
+
+        // Verify the claim set a server-side PX TTL, then shorten it explicitly before testing reclamation.
+        let mut conn = repo
+            .get_connection(repo.connections.primary(), "test_recovery_slot_expiry")
+            .await
+            .unwrap();
+        let pttl: i64 = redis::cmd("PTTL")
+            .arg(&redis_key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert!(
+            pttl > 0 && pttl <= 60_000,
+            "expected positive PX TTL on recovery slot key, got {pttl}"
+        );
+        let _: i64 = redis::cmd("PEXPIRE")
+            .arg(&redis_key)
+            .arg(20)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
 
         // Wait for Redis server-side PX expiry.
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         let token2 = repo
             .try_claim_recovery_slot(&key, 60_000)
             .await
@@ -6133,11 +6158,12 @@ mod tests {
             .expect("claim after expiry must succeed");
 
         assert!(repo.release_recovery_slot(&key, &token2).await.unwrap());
-        assert!(repo
+        let token3 = repo
             .try_claim_recovery_slot(&key, 60_000)
             .await
             .unwrap()
-            .is_some());
+            .expect("claim after explicit release must succeed");
+        assert!(repo.release_recovery_slot(&key, &token3).await.unwrap());
     }
 
     #[tokio::test]
