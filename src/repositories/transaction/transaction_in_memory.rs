@@ -37,6 +37,10 @@ pub struct InMemoryTransactionRepository {
     write_tokens: Box<Mutex<HashMap<String, String>>>,
     /// Idempotency records with their expiry time, keyed by `relayer_id:key`.
     idempotency: Mutex<HashMap<String, (IdempotencyRecord, Instant)>>,
+    /// Per-transaction recovery cooldown slots with their owner token and expiry time.
+    /// Boxed to keep `TransactionRepositoryStorage` variants close in size; uses
+    /// `std::sync::Mutex` since the lock is never held across `.await` points.
+    recovery_slots: Box<std::sync::Mutex<HashMap<String, (String, Instant)>>>,
 }
 
 impl Clone for InMemoryTransactionRepository {
@@ -59,10 +63,17 @@ impl Clone for InMemoryTransactionRepository {
             .map(|guard| guard.clone())
             .unwrap_or_else(|_| HashMap::new());
 
+        let recovery_slots = self
+            .recovery_slots
+            .try_lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| HashMap::new());
+
         Self {
             store: Mutex::new(data),
             write_tokens: Box::new(Mutex::new(write_tokens)),
             idempotency: Mutex::new(idempotency),
+            recovery_slots: Box::new(std::sync::Mutex::new(recovery_slots)),
         }
     }
 }
@@ -123,6 +134,21 @@ impl InMemoryTransactionRepository {
             store: Mutex::new(HashMap::new()),
             write_tokens: Box::new(Mutex::new(HashMap::new())),
             idempotency: Mutex::new(HashMap::new()),
+            recovery_slots: Box::new(std::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Drops expired recovery cooldown slots, matching Redis PX TTL behavior.
+    fn purge_expired_recovery_slots(map: &mut HashMap<String, (String, Instant)>) {
+        let now = Instant::now();
+        map.retain(|_, (_, expires_at)| *expires_at > now);
+    }
+
+    /// Clears all active recovery cooldown slots to simulate TTL expiry in tests.
+    #[cfg(test)]
+    pub(crate) async fn expire_recovery_slots(&self) {
+        if let Ok(mut slots) = self.recovery_slots.lock() {
+            slots.clear();
         }
     }
 
@@ -742,6 +768,44 @@ impl TransactionRepository for InMemoryTransactionRepository {
         let owned = matches!(idempotency.get(&map_key), Some((record, _)) if record.tx_id == tx_id);
         if owned {
             idempotency.remove(&map_key);
+        }
+        Ok(owned)
+    }
+
+    async fn try_claim_recovery_slot(
+        &self,
+        key: &str,
+        ttl_ms: u64,
+    ) -> Result<Option<String>, RepositoryError> {
+        if ttl_ms == 0 {
+            return Ok(Some(String::new()));
+        }
+        let mut slots = self
+            .recovery_slots
+            .lock()
+            .map_err(|e| RepositoryError::Unknown(format!("Failed to lock recovery slots: {e}")))?;
+        Self::purge_expired_recovery_slots(&mut slots);
+        if slots.contains_key(key) {
+            return Ok(None);
+        }
+        let token = uuid::Uuid::new_v4().to_string();
+        let expires_at = Instant::now() + Duration::from_millis(ttl_ms);
+        slots.insert(key.to_string(), (token.clone(), expires_at));
+        Ok(Some(token))
+    }
+
+    async fn release_recovery_slot(&self, key: &str, token: &str) -> Result<bool, RepositoryError> {
+        if token.is_empty() {
+            return Ok(false);
+        }
+        let mut slots = self
+            .recovery_slots
+            .lock()
+            .map_err(|e| RepositoryError::Unknown(format!("Failed to lock recovery slots: {e}")))?;
+        Self::purge_expired_recovery_slots(&mut slots);
+        let owned = matches!(slots.get(key), Some((current, _)) if current == token);
+        if owned {
+            slots.remove(key);
         }
         Ok(owned)
     }
@@ -3085,5 +3149,76 @@ mod tests {
             .unwrap();
         assert_eq!(updated.status, TransactionStatus::Failed);
         assert_eq!(updated.version, 0);
+    }
+
+    #[tokio::test]
+    async fn recovery_slot_claims_once_within_ttl_and_reclaims_after_expiry() {
+        let repo = InMemoryTransactionRepository::new();
+
+        let token = repo
+            .try_claim_recovery_slot("tx-1:scope", 40)
+            .await
+            .unwrap()
+            .expect("first claim must succeed");
+        assert!(!token.is_empty());
+
+        assert_eq!(
+            repo.try_claim_recovery_slot("tx-1:scope", 40)
+                .await
+                .unwrap(),
+            None,
+            "second claim within TTL must be rejected"
+        );
+
+        // A different key/scope is independent.
+        assert!(repo
+            .try_claim_recovery_slot("tx-1:next-scope", 40)
+            .await
+            .unwrap()
+            .is_some());
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            repo.try_claim_recovery_slot("tx-1:scope", 40)
+                .await
+                .unwrap()
+                .is_some(),
+            "claim after TTL expiry must succeed"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_slot_release_requires_matching_token() {
+        let repo = InMemoryTransactionRepository::new();
+
+        let token = repo
+            .try_claim_recovery_slot("tx-2:scope", 60_000)
+            .await
+            .unwrap()
+            .expect("first claim must succeed");
+
+        assert!(
+            !repo
+                .release_recovery_slot("tx-2:scope", "wrong-token")
+                .await
+                .unwrap(),
+            "mismatched token must not release the slot"
+        );
+        assert_eq!(
+            repo.try_claim_recovery_slot("tx-2:scope", 60_000)
+                .await
+                .unwrap(),
+            None
+        );
+
+        assert!(repo
+            .release_recovery_slot("tx-2:scope", &token)
+            .await
+            .unwrap());
+        assert!(repo
+            .try_claim_recovery_slot("tx-2:scope", 60_000)
+            .await
+            .unwrap()
+            .is_some());
     }
 }

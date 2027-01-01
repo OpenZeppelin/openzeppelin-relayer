@@ -2973,6 +2973,10 @@ mod tests {
                     }
                     Ok(updated_tx)
                 });
+            mock_transaction
+                .expect_try_claim_recovery_slot()
+                .times(1)
+                .returning(|_, _| Ok(Some("slot-token".to_string())));
 
             // Job producer expectations
             mock_job_producer
@@ -5621,6 +5625,10 @@ mod tests {
                     updated_tx.noop_count = update.noop_count;
                     Ok(updated_tx)
                 });
+            mock_transaction
+                .expect_try_claim_recovery_slot()
+                .times(usize::from(expect_job))
+                .returning(|_, _| Ok(Some("slot-token".to_string())));
 
             let mut mock_job_producer = MockJobProducerTrait::new();
             mock_job_producer

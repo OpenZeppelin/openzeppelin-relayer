@@ -60,6 +60,7 @@ struct Events {
     typed_error: Option<ProviderError>,
     fault: Option<(&'static str, bool)>,
     fail_enqueue: bool,
+    sign_error: bool,
     same_signature: bool,
     receipt: bool,
     cancel_in_send: bool,
@@ -186,6 +187,14 @@ impl Harness {
         mock_repo
             .expect_find_by_nonce()
             .returning(move |relayer, nonce| block_on(r.find_by_nonce(relayer, nonce)));
+        let r = repo.clone();
+        mock_repo
+            .expect_try_claim_recovery_slot()
+            .returning(move |key, ttl_ms| block_on(r.try_claim_recovery_slot(key, ttl_ms)));
+        let r = repo.clone();
+        mock_repo
+            .expect_release_recovery_slot()
+            .returning(move |key, token| block_on(r.release_recovery_slot(key, token)));
         let mut provider = MockEvmProviderTrait::new();
         let e = events.clone();
         provider.expect_get_balance().returning(move |_| {
@@ -296,25 +305,38 @@ impl Harness {
         let mut signer = MockSigner::new();
         let e = events.clone();
         signer.expect_sign_transaction().returning(move |data| {
-            let (tag, raw) = {
+            let (sign_error, tag, raw) = {
                 let mut events = e.lock().unwrap();
-                let tag = if events.same_signature {
-                    0
+                if events.sign_error {
+                    (true, 0, Vec::new())
                 } else {
-                    (events.signs.len() + 1) as u8
-                };
-                // A NOOP's bytes are sent only if they decode to the NOOP.
-                let data = data.get_evm_transaction_data().unwrap();
-                let raw = if is_noop(&data) {
-                    signed_raw(&data, tag.into())
-                } else {
-                    vec![tag]
-                };
-                events.signs.push(raw.clone());
-                (tag, raw)
+                    let tag = if events.same_signature {
+                        0
+                    } else {
+                        (events.signs.len() + 1) as u8
+                    };
+                    // A NOOP's bytes are sent only if they decode to the NOOP.
+                    let data = data.get_evm_transaction_data().unwrap();
+                    let raw = if is_noop(&data) {
+                        signed_raw(&data, tag.into())
+                    } else {
+                        vec![tag]
+                    };
+                    events.signs.push(raw.clone());
+                    (false, tag, raw)
+                }
             };
-            let pause = if tag == 1 { pause_sign.clone() } else { None };
+            let pause = if !sign_error && tag == 1 {
+                pause_sign.clone()
+            } else {
+                None
+            };
             Box::pin(async move {
+                if sign_error {
+                    return Err(crate::models::SignerError::SigningError(
+                        "signer outage".into(),
+                    ));
+                }
                 if let Some((reached, release)) = pause {
                     reached.notify_one();
                     release.notified().await;
@@ -2455,4 +2477,272 @@ async fn lost_release_reply_with_redelivered_job_sends_stored_bytes_once() {
     assert_eq!(stored.status, TransactionStatus::Submitted);
     assert!(stored.sent_at.is_some());
     assert!(h.events.lock().unwrap().signs.is_empty());
+}
+
+/// Issue #1010 (case 1): an unsigned record (cancel whose NOOP signing fails
+/// during a signer outage) queues at most one resubmit job per minimum interval
+/// across both `Sent` and `Submitted` states.
+#[tokio::test]
+async fn unsigned_cancel_recovery_respects_min_interval_during_signer_outage() {
+    for status in [TransactionStatus::Sent, TransactionStatus::Submitted] {
+        let h = Harness::new(tx(status.clone()), false, None).await;
+        h.worker.cancel_transaction(h.stored().await).await.unwrap();
+        assert!(
+            matches!(
+                h.events.lock().unwrap().jobs.as_slice(),
+                [TransactionCommand::Resubmit]
+            ),
+            "{status:?}: cancel queues initial NOOP resubmit"
+        );
+
+        // Signer outage: initial NOOP signing fails, leaving the record unsigned.
+        h.events.lock().unwrap().sign_error = true;
+        assert!(h
+            .worker
+            .resubmit_transaction(h.stored().await)
+            .await
+            .is_err());
+
+        // Consecutive status checks within the minimum interval queue nothing.
+        for _ in 0..3 {
+            h.cycle().await;
+            assert!(
+                h.events.lock().unwrap().jobs.is_empty(),
+                "{status:?}: status check within interval must not queue duplicate resubmit"
+            );
+        }
+
+        // Once the recovery slot expires, exactly one fresh resubmit is queued.
+        h.repo.expire_recovery_slots().await;
+        h.cycle().await;
+        assert!(matches!(
+            h.events.lock().unwrap().jobs.as_slice(),
+            [TransactionCommand::Resubmit]
+        ));
+        h.cycle().await;
+        assert!(h.events.lock().unwrap().jobs.is_empty());
+
+        // When the signer recovers, the queued resubmit signs and broadcasts the NOOP.
+        h.events.lock().unwrap().sign_error = false;
+        h.run_job(TransactionCommand::Resubmit).await;
+        let stored = h.stored().await;
+        assert!(stored.sent_at.is_some());
+        assert_eq!(h.events.lock().unwrap().signs.len(), 1);
+    }
+}
+
+/// Issue #1010 (case 2): signed bytes repeatedly rejected by a node before the
+/// next reprice is due get at most one submit job per minimum interval.
+#[tokio::test]
+async fn rejected_signed_bytes_recovery_respects_min_interval() {
+    for status in [TransactionStatus::Sent, TransactionStatus::Submitted] {
+        let h = Harness::new(tx(status.clone()), false, None).await;
+        h.age_payload(30).await; // Past 25s resend gate, before 180s reprice timer.
+
+        // First status check queues one Submit job.
+        h.cycle().await;
+        assert!(matches!(
+            h.events.lock().unwrap().jobs.as_slice(),
+            [TransactionCommand::Submit]
+        ));
+
+        // Node rejects the stored bytes; version bumps to Submitted, priced_at unchanged.
+        h.events.lock().unwrap().typed_error = Some(rpc_error(-32000, "fee too low"));
+        assert!(h.worker.submit_transaction(h.stored().await).await.is_err());
+        assert_eq!(h.stored().await.status, TransactionStatus::Submitted);
+        assert!(h.stored().await.sent_at.is_none());
+
+        // Repeated checks within the minimum interval do not queue another Submit.
+        for _ in 0..3 {
+            h.cycle().await;
+            assert!(
+                h.events.lock().unwrap().jobs.is_empty(),
+                "{status:?}: rejected bytes must wait for minimum interval"
+            );
+        }
+
+        // After the interval elapses, exactly one retry is queued.
+        h.repo.expire_recovery_slots().await;
+        h.cycle().await;
+        assert!(matches!(
+            h.events.lock().unwrap().jobs.as_slice(),
+            [TransactionCommand::Submit]
+        ));
+        h.cycle().await;
+        assert!(h.events.lock().unwrap().jobs.is_empty());
+    }
+}
+
+/// Issue #1010: a due reprice whose resubmit job fails before saving a new payload
+/// respects the minimum interval instead of re-queueing on every check.
+#[tokio::test]
+async fn due_reprice_recovery_respects_min_interval_when_resubmit_fails() {
+    let mut record = tx(TransactionStatus::Submitted);
+    record.sent_at = Some((Utc::now() - Duration::minutes(59)).to_rfc3339());
+    let h = Harness::new(record, false, None).await;
+
+    h.cycle().await;
+    assert!(matches!(
+        h.events.lock().unwrap().jobs.as_slice(),
+        [TransactionCommand::Resubmit]
+    ));
+
+    h.events.lock().unwrap().sign_error = true;
+    assert!(h
+        .worker
+        .resubmit_transaction(h.stored().await)
+        .await
+        .is_err());
+
+    for _ in 0..3 {
+        h.cycle().await;
+        assert!(h.events.lock().unwrap().jobs.is_empty());
+    }
+
+    h.repo.expire_recovery_slots().await;
+    h.cycle().await;
+    assert!(matches!(
+        h.events.lock().unwrap().jobs.as_slice(),
+        [TransactionCommand::Resubmit]
+    ));
+}
+
+/// Issue #1010 (case 3): write node answers "nonce too low" while the read node
+/// lags behind (`on_chain_nonce == tx_nonce`). The hinted status check queued by
+/// the probe must not queue another recovery job or spawn more hinted jobs.
+#[tokio::test]
+async fn nonce_too_low_with_lagging_read_node_does_not_multiply_jobs() {
+    let h = Harness::new(tx(TransactionStatus::Submitted), false, None).await;
+    h.age_payload(200).await; // Unsent and due for reprice -> probe stored bytes.
+    h.events.lock().unwrap().chain_nonce = Some(7); // Read node still sees nonce 7 unused.
+
+    h.cycle().await;
+    assert!(matches!(
+        h.events.lock().unwrap().jobs.as_slice(),
+        [TransactionCommand::Resubmit]
+    ));
+
+    // Probe hits write node -> "nonce too low" without repricing -> queues 1 hinted check.
+    h.events.lock().unwrap().typed_error = Some(rpc_error(-32000, "nonce too low"));
+    h.run_job(TransactionCommand::Resubmit).await;
+    assert_eq!(h.events.lock().unwrap().status_jobs.len(), 1);
+    let (_, metadata) = h.events.lock().unwrap().status_jobs.pop().unwrap();
+
+    // Running both the hinted check and an ordinary check within the interval queues nothing.
+    h.events.lock().unwrap().jobs.clear();
+    h.worker
+        .handle_transaction_status(
+            h.stored().await,
+            Some(StatusCheckContext::default().with_job_metadata(metadata)),
+        )
+        .await
+        .unwrap();
+    assert!(h.events.lock().unwrap().jobs.is_empty());
+    assert!(h.events.lock().unwrap().status_jobs.is_empty());
+
+    h.cycle().await;
+    assert!(h.events.lock().unwrap().jobs.is_empty());
+    assert!(h.events.lock().unwrap().status_jobs.is_empty());
+
+    // After the minimum interval elapses, recovery resumes cleanly.
+    h.repo.expire_recovery_slots().await;
+    h.cycle().await;
+    assert!(matches!(
+        h.events.lock().unwrap().jobs.as_slice(),
+        [TransactionCommand::Resubmit]
+    ));
+}
+
+/// Concurrent status checks on the same stale transaction claim the recovery slot
+/// atomically so only one recovery job is enqueued and neither check errors.
+#[tokio::test]
+async fn concurrent_status_checks_queue_single_recovery_job() {
+    let h = Harness::new(tx(TransactionStatus::Submitted), false, None).await;
+    h.age_payload(30).await;
+    let snapshot = h.stored().await;
+
+    let (r1, r2) = tokio::join!(
+        h.worker.handle_transaction_status(snapshot.clone(), None),
+        h.worker.handle_transaction_status(snapshot, None),
+    );
+    r1.unwrap();
+    r2.unwrap();
+    assert!(matches!(
+        h.events.lock().unwrap().jobs.as_slice(),
+        [TransactionCommand::Submit]
+    ));
+}
+
+/// A failed recovery enqueue releases the slot immediately so the next status
+/// check retries without waiting for the cooldown TTL.
+#[tokio::test]
+async fn failed_recovery_enqueue_releases_slot_for_immediate_retry() {
+    let h = Harness::new(tx(TransactionStatus::Submitted), false, None).await;
+    h.age_payload(30).await;
+
+    h.events.lock().unwrap().fail_enqueue = true;
+    assert!(h
+        .worker
+        .handle_transaction_status(h.stored().await, None)
+        .await
+        .is_err());
+
+    h.events.lock().unwrap().fail_enqueue = false;
+    h.cycle().await;
+    assert!(matches!(
+        h.events.lock().unwrap().jobs.as_slice(),
+        [TransactionCommand::Submit]
+    ));
+}
+
+/// Forward progress (accepted send on Arbitrum's 20 s cadence, or expiry-driven
+/// NOOP conversion) advances the recovery slot scope immediately without waiting
+/// for an earlier slot TTL to expire.
+#[tokio::test]
+async fn forward_progress_and_noop_conversion_start_fresh_recovery_window() {
+    // 1. Arbitrum: pre-send recovery slot does not delay the 20s reprice after acceptance.
+    let h = Harness::new(tx(TransactionStatus::Submitted), true, None).await;
+    h.age_payload(30).await;
+    h.cycle().await;
+    assert!(matches!(
+        h.events.lock().unwrap().jobs.as_slice(),
+        [TransactionCommand::Resubmit]
+    ));
+    h.run_job(TransactionCommand::Submit).await;
+    assert!(h.stored().await.sent_at.is_some());
+    // Move sent_at past Arbitrum's 20s reprice threshold without expiring recovery slots.
+    h.patch(TransactionUpdateRequest {
+        sent_at: Some((Utc::now() - Duration::seconds(21)).to_rfc3339()),
+        ..Default::default()
+    })
+    .await;
+    h.cycle().await;
+    assert!(matches!(
+        h.events.lock().unwrap().jobs.as_slice(),
+        [TransactionCommand::Resubmit]
+    ));
+
+    // 2. Expiry NOOP conversion starts a fresh slot scope (noop_count increments).
+    let h = Harness::new(tx(TransactionStatus::Submitted), false, None).await;
+    h.age_payload(30).await;
+    h.cycle().await;
+    assert!(matches!(
+        h.events.lock().unwrap().jobs.as_slice(),
+        [TransactionCommand::Submit]
+    ));
+    let mut expired = h.stored().await;
+    expired.valid_until = Some((Utc::now() - Duration::seconds(1)).to_rfc3339());
+    h.repo.update(expired.id.clone(), expired).await.unwrap();
+    h.cycle().await;
+    assert!(matches!(
+        h.events.lock().unwrap().jobs.as_slice(),
+        [TransactionCommand::Resubmit]
+    ));
+    let data = h
+        .stored()
+        .await
+        .network_data
+        .get_evm_transaction_data()
+        .unwrap();
+    assert!(is_noop(&data));
 }

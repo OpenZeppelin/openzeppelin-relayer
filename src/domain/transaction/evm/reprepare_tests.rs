@@ -1160,6 +1160,14 @@ async fn cancel_during_resubmit_preserves_cancel_patch() {
         signer("NOOP", Arc::new(Mutex::new(vec![])), None, Some(1)),
         &jobs,
     );
+    // Immediate status check within the minimum recovery interval does not duplicate
+    // the cancel's resubmit job; once the interval elapses, recovery queues another.
+    recovery
+        .handle_transaction_status(current.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(jobs.submit.load(Ordering::SeqCst), 1);
+    repo.expire_recovery_slots().await;
     recovery
         .handle_transaction_status(current, None)
         .await
