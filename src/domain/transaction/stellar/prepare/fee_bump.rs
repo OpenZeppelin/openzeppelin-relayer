@@ -1259,5 +1259,535 @@ mod signed_xdr_tests {
                 other => panic!("Expected ValidationError, got: {other:?}"),
             }
         }
+
+        #[tokio::test]
+        async fn test_process_fee_bump_user_strategy_rejects_relayer_as_inner_source() {
+            let relayer = create_test_relayer();
+            let provider = MockStellarProviderTrait::new();
+            let mut signer = MockSigner::new();
+            let dex_service = MockStellarDexServiceTrait::new();
+
+            // Signer must never be invoked when gasless validation rejects the relayer as inner source.
+            signer.expect_sign_transaction().times(0);
+
+            let policy = create_user_fee_policy();
+            // Even with a valid USDC fee payment op, User strategy must reject relayer as inner source.
+            let xdr = create_signed_xdr_with_fee_payment(&relayer.address, &relayer.address);
+
+            let stellar_data = StellarTransactionData {
+                source_account: relayer.address.clone(),
+                fee: None,
+                sequence_number: None,
+                memo: None,
+                valid_until: None,
+                network_passphrase: "Test SDF Network ; September 2015".to_string(),
+                signatures: vec![],
+                hash: None,
+                simulation_transaction_data: None,
+                transaction_input: TransactionInput::SignedXdr {
+                    xdr,
+                    max_fee: 1_000_000,
+                },
+                signed_envelope_xdr: None,
+                transaction_result_xdr: None,
+            };
+
+            let err = process_fee_bump(
+                &relayer.address,
+                stellar_data,
+                &provider,
+                &signer,
+                Some(&policy),
+                &dex_service,
+            )
+            .await
+            .expect_err("User fee payment strategy must reject relayer as inner source");
+
+            match err {
+                TransactionError::ValidationError(msg) => {
+                    assert!(
+                        msg.contains("Transaction source account cannot be the relayer address"),
+                        "Unexpected validation error: {msg}"
+                    );
+                }
+                other => panic!("Expected ValidationError, got: {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn test_process_fee_bump_user_strategy_rejects_muxed_relayer_as_inner_source() {
+            let relayer = create_test_relayer();
+            let provider = MockStellarProviderTrait::new();
+            let mut signer = MockSigner::new();
+            let dex_service = MockStellarDexServiceTrait::new();
+
+            signer.expect_sign_transaction().times(0);
+
+            let policy = create_user_fee_policy();
+            let relayer_pk = PublicKey::from_string(&relayer.address).unwrap();
+            let usdc_issuer =
+                PublicKey::from_string("GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5")
+                    .unwrap();
+
+            let fee_payment_op = Operation {
+                source_account: None,
+                body: OperationBody::Payment(PaymentOp {
+                    destination: MuxedAccount::Ed25519(Uint256(relayer_pk.0)),
+                    asset: Asset::CreditAlphanum4(AlphaNum4 {
+                        asset_code: AssetCode4(*b"USDC"),
+                        issuer: AccountId(stellar_xdr::PublicKey::PublicKeyTypeEd25519(Uint256(
+                            usdc_issuer.0,
+                        ))),
+                    }),
+                    amount: 1_500_000,
+                }),
+            };
+
+            let tx = Transaction {
+                source_account: MuxedAccount::MuxedEd25519(stellar_xdr::MuxedAccountMed25519 {
+                    id: 42,
+                    ed25519: Uint256(relayer_pk.0),
+                }),
+                fee: 200,
+                seq_num: SequenceNumber(2),
+                cond: Preconditions::None,
+                memo: Memo::None,
+                operations: vec![fee_payment_op].try_into().unwrap(),
+                ext: TransactionExt::V0,
+            };
+
+            let envelope = TransactionEnvelope::Tx(TransactionV1Envelope {
+                tx,
+                signatures: vec![dummy_signature()].try_into().unwrap(),
+            });
+            let xdr = envelope.to_xdr_base64(Limits::none()).unwrap();
+
+            let stellar_data = StellarTransactionData {
+                source_account: relayer.address.clone(),
+                fee: None,
+                sequence_number: None,
+                memo: None,
+                valid_until: None,
+                network_passphrase: "Test SDF Network ; September 2015".to_string(),
+                signatures: vec![],
+                hash: None,
+                simulation_transaction_data: None,
+                transaction_input: TransactionInput::SignedXdr {
+                    xdr,
+                    max_fee: 1_000_000,
+                },
+                signed_envelope_xdr: None,
+                transaction_result_xdr: None,
+            };
+
+            let err = process_fee_bump(
+                &relayer.address,
+                stellar_data,
+                &provider,
+                &signer,
+                Some(&policy),
+                &dex_service,
+            )
+            .await
+            .expect_err("User fee payment strategy must reject muxed relayer as inner source");
+
+            match err {
+                TransactionError::ValidationError(msg) => {
+                    assert!(
+                        msg.contains("Transaction source account cannot be the relayer address"),
+                        "Unexpected validation error: {msg}"
+                    );
+                }
+                other => panic!("Expected ValidationError, got: {other:?}"),
+            }
+        }
+    }
+
+    mod relayer_source_fee_bump_tests {
+        use super::*;
+        use crate::domain::relayer::xdr_utils::muxed_account_to_string;
+        use crate::domain::{SignTransactionResponse, SignTransactionResponseStellar};
+        use crate::models::{RelayerStellarPolicy, StellarFeePaymentStrategy};
+        use crate::services::provider::MockStellarProviderTrait;
+        use crate::services::signer::MockSigner;
+        use crate::services::stellar_dex::MockStellarDexServiceTrait;
+        use std::future::ready;
+        use stellar_xdr::{
+            AlphaNum4, AssetCode4, BeginSponsoringFutureReservesOp, ChangeTrustAsset,
+            ChangeTrustOp, CreateAccountOp, DecoratedSignature, FeeBumpTransactionInnerTx, Limits,
+            Memo, Operation, OperationBody, Preconditions, ReadXdr, SequenceNumber, Signature,
+            SignatureHint, Transaction, TransactionEnvelope, TransactionExt, TransactionV1Envelope,
+            WriteXdr,
+        };
+
+        /// Builds the multi-party sponsored account activation transaction from #898:
+        /// - Transaction source: relayer
+        /// - Ops: BeginSponsoringFutureReserves (relayer), CreateAccount (relayer, balance 0),
+        ///   ChangeTrust (user), EndSponsoringFutureReserves (user)
+        /// - Co-signed by both the user and the relayer
+        fn create_sponsored_activation_envelope(
+            relayer_address: &str,
+            user_address: &str,
+            signatures: Vec<DecoratedSignature>,
+        ) -> TransactionEnvelope {
+            let relayer_muxed = create_muxed_account(relayer_address);
+            let user_muxed = create_muxed_account(user_address);
+            let user_account_id = create_account_id(user_address);
+            let usdc_issuer =
+                create_account_id("GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5");
+
+            let ops = vec![
+                Operation {
+                    source_account: Some(relayer_muxed.clone()),
+                    body: OperationBody::BeginSponsoringFutureReserves(
+                        BeginSponsoringFutureReservesOp {
+                            sponsored_id: user_account_id.clone(),
+                        },
+                    ),
+                },
+                Operation {
+                    source_account: Some(relayer_muxed.clone()),
+                    body: OperationBody::CreateAccount(CreateAccountOp {
+                        destination: user_account_id,
+                        starting_balance: 0,
+                    }),
+                },
+                Operation {
+                    source_account: Some(user_muxed.clone()),
+                    body: OperationBody::ChangeTrust(ChangeTrustOp {
+                        line: ChangeTrustAsset::CreditAlphanum4(AlphaNum4 {
+                            asset_code: AssetCode4(*b"USDC"),
+                            issuer: usdc_issuer,
+                        }),
+                        limit: i64::MAX,
+                    }),
+                },
+                Operation {
+                    source_account: Some(user_muxed),
+                    body: OperationBody::EndSponsoringFutureReserves,
+                },
+            ];
+
+            let tx = Transaction {
+                source_account: relayer_muxed,
+                fee: 400,
+                seq_num: SequenceNumber(42),
+                cond: Preconditions::None,
+                memo: Memo::None,
+                operations: ops.try_into().unwrap(),
+                ext: TransactionExt::V0,
+            };
+
+            TransactionEnvelope::Tx(TransactionV1Envelope {
+                tx,
+                signatures: signatures.try_into().unwrap(),
+            })
+        }
+
+        #[tokio::test]
+        async fn test_process_fee_bump_allows_relayer_as_inner_source_for_presigned_multiparty_tx()
+        {
+            let relayer = create_test_relayer();
+            let user_account = TEST_PK_2;
+            let provider = MockStellarProviderTrait::new();
+            let mut signer = MockSigner::new();
+            let dex_service = MockStellarDexServiceTrait::new();
+
+            let outer_fee_bump_sig = DecoratedSignature {
+                hint: SignatureHint([0xAA, 0xBB, 0xCC, 0xDD]),
+                signature: Signature(vec![0x77; 64].try_into().unwrap()),
+            };
+            let outer_sig_clone = outer_fee_bump_sig.clone();
+
+            signer
+                .expect_sign_transaction()
+                .times(1)
+                .returning(move |_| {
+                    let sig = outer_sig_clone.clone();
+                    Box::pin(ready(Ok(SignTransactionResponse::Stellar(
+                        SignTransactionResponseStellar { signature: sig },
+                    ))))
+                });
+
+            let user_sig = DecoratedSignature {
+                hint: SignatureHint([0x11, 0x22, 0x33, 0x44]),
+                signature: Signature(vec![0x11; 64].try_into().unwrap()),
+            };
+            let relayer_inner_sig = DecoratedSignature {
+                hint: SignatureHint([0x55, 0x66, 0x77, 0x88]),
+                signature: Signature(vec![0x22; 64].try_into().unwrap()),
+            };
+            let expected_inner_sigs = vec![user_sig.clone(), relayer_inner_sig.clone()];
+
+            let inner_envelope = create_sponsored_activation_envelope(
+                &relayer.address,
+                user_account,
+                expected_inner_sigs.clone(),
+            );
+            let xdr = inner_envelope.to_xdr_base64(Limits::none()).unwrap();
+
+            let policy = RelayerStellarPolicy {
+                fee_payment_strategy: Some(StellarFeePaymentStrategy::Relayer),
+                ..Default::default()
+            };
+
+            let stellar_data = StellarTransactionData {
+                source_account: relayer.address.clone(),
+                fee: None,
+                sequence_number: None,
+                memo: None,
+                valid_until: None,
+                network_passphrase: "Test SDF Network ; September 2015".to_string(),
+                signatures: vec![],
+                hash: None,
+                simulation_transaction_data: None,
+                transaction_input: TransactionInput::SignedXdr {
+                    xdr,
+                    max_fee: 1_000_000,
+                },
+                signed_envelope_xdr: None,
+                transaction_result_xdr: None,
+            };
+
+            let prepared = process_fee_bump(
+                &relayer.address,
+                stellar_data,
+                &provider,
+                &signer,
+                Some(&policy),
+                &dex_service,
+            )
+            .await
+            .expect(
+                "Relayer-paid fee-bump should allow pre-signed tx with relayer as inner source",
+            );
+
+            assert_eq!(prepared.fee, Some(1_000_000));
+            let signed_xdr = prepared
+                .signed_envelope_xdr
+                .as_deref()
+                .expect("signed_envelope_xdr must be populated");
+            let parsed = TransactionEnvelope::from_xdr_base64(signed_xdr, Limits::none()).unwrap();
+
+            match parsed {
+                TransactionEnvelope::TxFeeBump(fb) => {
+                    assert_eq!(
+                        muxed_account_to_string(&fb.tx.fee_source).unwrap(),
+                        relayer.address
+                    );
+                    assert_eq!(fb.tx.fee, 1_000_000);
+                    assert_eq!(fb.signatures.as_slice(), &[outer_fee_bump_sig]);
+
+                    let FeeBumpTransactionInnerTx::Tx(inner) = fb.tx.inner_tx;
+                    assert_eq!(
+                        muxed_account_to_string(&inner.tx.source_account).unwrap(),
+                        relayer.address
+                    );
+                    assert_eq!(inner.tx.seq_num.0, 42);
+                    assert_eq!(inner.tx.operations.len(), 4);
+                    assert_eq!(inner.signatures.as_slice(), expected_inner_sigs.as_slice());
+                }
+                other => panic!("Expected TxFeeBump envelope, got: {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn test_prepare_transaction_impl_preserves_inner_signatures_when_relayer_is_source() {
+            let relayer = create_test_relayer();
+            let mut mocks = default_test_mocks();
+
+            // Sequence counter must NOT be touched for pre-signed SignedXdr.
+            mocks.counter.expect_get_and_increment().times(0);
+
+            mocks
+                .signer
+                .expect_sign_transaction()
+                .times(1)
+                .returning(|_| {
+                    Box::pin(async {
+                        Ok(SignTransactionResponse::Stellar(
+                            SignTransactionResponseStellar {
+                                signature: dummy_signature_with_hint([0xDE, 0xAD, 0xBE, 0xEF]),
+                            },
+                        ))
+                    })
+                });
+
+            mocks
+                .tx_repo
+                .expect_partial_update()
+                .withf(|_, upd| upd.status == Some(TransactionStatus::Sent))
+                .returning(|id, upd| {
+                    let mut tx = create_test_transaction("relayer-1");
+                    tx.id = id;
+                    tx.status = upd.status.unwrap();
+                    tx.network_data = upd.network_data.unwrap();
+                    Ok::<_, RepositoryError>(tx)
+                });
+
+            mocks
+                .job_producer
+                .expect_produce_submit_transaction_job()
+                .times(1)
+                .returning(|_, _| Box::pin(async { Ok(()) }));
+
+            mocks
+                .job_producer
+                .expect_produce_send_notification_job()
+                .times(1)
+                .returning(|_, _| Box::pin(async { Ok(()) }));
+
+            let handler = make_stellar_tx_handler(relayer.clone(), mocks);
+            let mut tx = create_test_transaction(&relayer.id);
+            let mut stellar_data = tx
+                .network_data
+                .get_stellar_transaction_data()
+                .unwrap()
+                .clone();
+
+            let inner_sigs = vec![
+                dummy_signature_with_hint([1, 2, 3, 4]),
+                dummy_signature_with_hint([5, 6, 7, 8]),
+            ];
+            let inner_envelope = create_sponsored_activation_envelope(
+                &relayer.address,
+                TEST_PK_2,
+                inner_sigs.clone(),
+            );
+            stellar_data.transaction_input = TransactionInput::SignedXdr {
+                xdr: inner_envelope.to_xdr_base64(Limits::none()).unwrap(),
+                max_fee: 1_000_000,
+            };
+            stellar_data.sequence_number = None;
+            tx.network_data = NetworkTransactionData::Stellar(stellar_data);
+
+            let updated_tx = handler
+                .prepare_transaction_impl(tx)
+                .await
+                .expect("prepare_transaction_impl should succeed for co-signed relayer-source tx");
+            assert_eq!(updated_tx.status, TransactionStatus::Sent);
+
+            let data = updated_tx
+                .network_data
+                .get_stellar_transaction_data()
+                .unwrap();
+            let fb_env = TransactionEnvelope::from_xdr_base64(
+                data.signed_envelope_xdr.as_deref().unwrap(),
+                Limits::none(),
+            )
+            .unwrap();
+            match fb_env {
+                TransactionEnvelope::TxFeeBump(fb) => {
+                    let FeeBumpTransactionInnerTx::Tx(inner) = fb.tx.inner_tx;
+                    assert_eq!(inner.signatures.as_slice(), inner_sigs.as_slice());
+                    assert_eq!(inner.tx.seq_num.0, 42);
+                }
+                other => panic!("Expected TxFeeBump, got: {other:?}"),
+            }
+        }
+
+        #[tokio::test]
+        async fn test_process_fee_bump_relayer_strategy_rejects_unsigned_relayer_source_xdr() {
+            let relayer = create_test_relayer();
+            let provider = MockStellarProviderTrait::new();
+            let mut signer = MockSigner::new();
+            let dex_service = MockStellarDexServiceTrait::new();
+
+            signer.expect_sign_transaction().times(0);
+
+            let unsigned_envelope =
+                create_sponsored_activation_envelope(&relayer.address, TEST_PK_2, vec![]);
+            let xdr = unsigned_envelope.to_xdr_base64(Limits::none()).unwrap();
+
+            let policy = RelayerStellarPolicy {
+                fee_payment_strategy: Some(StellarFeePaymentStrategy::Relayer),
+                ..Default::default()
+            };
+
+            let stellar_data = StellarTransactionData {
+                source_account: relayer.address.clone(),
+                fee: None,
+                sequence_number: None,
+                memo: None,
+                valid_until: None,
+                network_passphrase: "Test SDF Network ; September 2015".to_string(),
+                signatures: vec![],
+                hash: None,
+                simulation_transaction_data: None,
+                transaction_input: TransactionInput::SignedXdr {
+                    xdr,
+                    max_fee: 1_000_000,
+                },
+                signed_envelope_xdr: None,
+                transaction_result_xdr: None,
+            };
+
+            let err = process_fee_bump(
+                &relayer.address,
+                stellar_data,
+                &provider,
+                &signer,
+                Some(&policy),
+                &dex_service,
+            )
+            .await
+            .expect_err("Unsigned inner tx must still be rejected");
+
+            assert!(matches!(err, TransactionError::ValidationError(_)));
+        }
+
+        #[tokio::test]
+        async fn test_process_fee_bump_relayer_strategy_enforces_cap15_min_fee_for_same_source() {
+            let relayer = create_test_relayer();
+            let provider = MockStellarProviderTrait::new();
+            let mut signer = MockSigner::new();
+            let dex_service = MockStellarDexServiceTrait::new();
+
+            signer.expect_sign_transaction().times(0);
+
+            let inner_envelope = create_sponsored_activation_envelope(
+                &relayer.address,
+                TEST_PK_2,
+                vec![
+                    dummy_signature_with_hint([1, 2, 3, 4]),
+                    dummy_signature_with_hint([5, 6, 7, 8]),
+                ],
+            );
+            let xdr = inner_envelope.to_xdr_base64(Limits::none()).unwrap();
+
+            let policy = RelayerStellarPolicy {
+                fee_payment_strategy: Some(StellarFeePaymentStrategy::Relayer),
+                ..Default::default()
+            };
+
+            // Inner tx has 4 ops at 100 stroops/op (fee = 400); CAP-0015 requires >= 500 stroops.
+            let stellar_data = StellarTransactionData {
+                source_account: relayer.address.clone(),
+                fee: None,
+                sequence_number: None,
+                memo: None,
+                valid_until: None,
+                network_passphrase: "Test SDF Network ; September 2015".to_string(),
+                signatures: vec![],
+                hash: None,
+                simulation_transaction_data: None,
+                transaction_input: TransactionInput::SignedXdr { xdr, max_fee: 400 },
+                signed_envelope_xdr: None,
+                transaction_result_xdr: None,
+            };
+
+            let err = process_fee_bump(
+                &relayer.address,
+                stellar_data,
+                &provider,
+                &signer,
+                Some(&policy),
+                &dex_service,
+            )
+            .await
+            .expect_err("max_fee below CAP-0015 minimum must be rejected");
+
+            assert!(matches!(err, TransactionError::ValidationError(_)));
+        }
     }
 }
