@@ -39,6 +39,7 @@ const STATUS_PREFIX: &str = "status";
 const STATUS_SORTED_PREFIX: &str = "status_sorted";
 const NONCE_PREFIX: &str = "nonce";
 const IDEMPOTENCY_PREFIX: &str = "idempotency";
+const RECOVERY_SLOT_PREFIX: &str = "tx_recovery_slot";
 const TX_TO_RELAYER_PREFIX: &str = "tx_to_relayer";
 const RELAYER_LIST_KEY: &str = "relayer_list";
 const TX_BY_CREATED_AT_PREFIX: &str = "tx_by_created_at";
@@ -425,6 +426,15 @@ impl RedisTransactionRepository {
         format!(
             "{}:{}:{}:{}:{}",
             self.key_prefix, RELAYER_PREFIX, relayer_id, IDEMPOTENCY_PREFIX, key
+        )
+    }
+
+    /// Generate key for per-transaction recovery-enqueue cooldown:
+    /// {prefix}:relayer:tx_recovery_slot:{key}
+    fn tx_recovery_slot_key(&self, key: &str) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            self.key_prefix, RELAYER_PREFIX, RECOVERY_SLOT_PREFIX, key
         )
     }
 
@@ -2941,6 +2951,63 @@ impl TransactionRepository for RedisTransactionRepository {
             .invoke_async(&mut conn)
             .await
             .map_err(|e| self.map_redis_error(e, "release_idempotency_key_if_unused"))?;
+
+        Ok(deleted == 1)
+    }
+
+    async fn try_claim_recovery_slot(
+        &self,
+        key: &str,
+        ttl_ms: u64,
+    ) -> Result<Option<String>, RepositoryError> {
+        if ttl_ms == 0 {
+            return Ok(Some(String::new()));
+        }
+
+        let redis_key = self.tx_recovery_slot_key(key);
+        let token = uuid::Uuid::new_v4().to_string();
+        let mut conn = self
+            .get_connection(self.connections.primary(), "try_claim_recovery_slot")
+            .await?;
+
+        // Single atomic check-and-set on the primary with server-side monotonic TTL.
+        let result: Option<String> = redis::cmd("SET")
+            .arg(&redis_key)
+            .arg(&token)
+            .arg("NX")
+            .arg("PX")
+            .arg(ttl_ms)
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| self.map_redis_error(e, "try_claim_recovery_slot"))?;
+
+        Ok(result.map(|_| token))
+    }
+
+    async fn release_recovery_slot(&self, key: &str, token: &str) -> Result<bool, RepositoryError> {
+        if token.is_empty() {
+            return Ok(false);
+        }
+
+        let redis_key = self.tx_recovery_slot_key(key);
+        let mut conn = self
+            .get_connection(self.connections.primary(), "release_recovery_slot")
+            .await?;
+
+        let script = Script::new(
+            r#"
+            if redis.call('GET', KEYS[1]) == ARGV[1] then
+                return redis.call('DEL', KEYS[1])
+            end
+            return 0
+            "#,
+        );
+        let deleted: i64 = script
+            .key(&redis_key)
+            .arg(token)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(|e| self.map_redis_error(e, "release_recovery_slot"))?;
 
         Ok(deleted == 1)
     }
@@ -6028,5 +6095,102 @@ mod tests {
             result,
             Err(RepositoryError::ConcurrentUpdateConflict(_))
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_recovery_slot_claim_blocks_until_expiry_and_checks_token() {
+        let repo = setup_test_repo().await;
+        let key = format!("tx-recovery-{}", Uuid::new_v4());
+        let redis_key = repo.tx_recovery_slot_key(&key);
+
+        let _token = repo
+            .try_claim_recovery_slot(&key, 60_000)
+            .await
+            .unwrap()
+            .expect("first claim must succeed");
+
+        assert_eq!(
+            repo.try_claim_recovery_slot(&key, 60_000).await.unwrap(),
+            None,
+            "second claim within TTL must be rejected"
+        );
+
+        assert!(
+            !repo
+                .release_recovery_slot(&key, "wrong-token")
+                .await
+                .unwrap(),
+            "mismatched token must not release the slot"
+        );
+        assert_eq!(
+            repo.try_claim_recovery_slot(&key, 60_000).await.unwrap(),
+            None
+        );
+
+        // Verify the claim set a server-side PX TTL, then shorten it explicitly before testing reclamation.
+        let mut conn = repo
+            .get_connection(repo.connections.primary(), "test_recovery_slot_expiry")
+            .await
+            .unwrap();
+        let pttl: i64 = redis::cmd("PTTL")
+            .arg(&redis_key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert!(
+            pttl > 0 && pttl <= 60_000,
+            "expected positive PX TTL on recovery slot key, got {pttl}"
+        );
+        let _: i64 = redis::cmd("PEXPIRE")
+            .arg(&redis_key)
+            .arg(20)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+
+        // Wait for Redis server-side PX expiry.
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let token2 = repo
+            .try_claim_recovery_slot(&key, 60_000)
+            .await
+            .unwrap()
+            .expect("claim after expiry must succeed");
+
+        assert!(repo.release_recovery_slot(&key, &token2).await.unwrap());
+        let token3 = repo
+            .try_claim_recovery_slot(&key, 60_000)
+            .await
+            .unwrap()
+            .expect("claim after explicit release must succeed");
+        assert!(repo.release_recovery_slot(&key, &token3).await.unwrap());
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires active Redis instance"]
+    async fn test_recovery_slot_single_connection_pool_no_deadlock() {
+        let redis_url = std::env::var("REDIS_TEST_URL")
+            .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+        let cfg = Config::from_url(&redis_url);
+        let pool = Arc::new(
+            cfg.builder()
+                .expect("Failed to create pool builder")
+                .max_size(1)
+                .runtime(Runtime::Tokio1)
+                .build()
+                .expect("Failed to build 1-conn Redis pool"),
+        );
+        let connections = Arc::new(RedisConnections::new_single_pool(pool));
+        let repo =
+            RedisTransactionRepository::new(connections, format!("test_pool1_{}", Uuid::new_v4()))
+                .unwrap();
+
+        let key = format!("tx-pool1-{}", Uuid::new_v4());
+        let token = repo
+            .try_claim_recovery_slot(&key, 5_000)
+            .await
+            .unwrap()
+            .expect("claim on 1-conn pool must succeed");
+        assert!(repo.release_recovery_slot(&key, &token).await.unwrap());
     }
 }

@@ -92,6 +92,35 @@ fn without_nonce_used_seen(
     Some(metadata)
 }
 
+/// Recovery job kind queued from a status check.
+#[derive(Clone, Copy, Debug)]
+enum RecoveryJobKind {
+    Submit,
+    Resubmit,
+}
+
+/// Scope key for the per-transaction recovery-enqueue cooldown window.
+///
+/// Keyed by transaction ID and the fields that only advance on real forward
+/// progress (`priced_at`, `sent_at`, `noop_count`, `is_canceled`):
+/// - Repeated failures on the same payload/state (unsigned NOOP signing failure,
+///   repeatedly rejected signed bytes, or `"nonce too low"` with a lagging read
+///   node) share one key and are bounded to at most one recovery job per
+///   `EVM_RESEND_TIMEOUT_SECONDS`.
+/// - Real forward progress (new signed payload, accepted send, NOOP conversion,
+///   or cancellation) immediately moves to a new key without bumping `version`
+///   or delaying subsequent timers (such as Arbitrum's 20 s reprice).
+fn recovery_slot_key(tx: &TransactionRepoModel) -> String {
+    format!(
+        "{}|{}|{}|{}|{}",
+        tx.id,
+        tx.priced_at.as_deref().unwrap_or(""),
+        tx.sent_at.as_deref().unwrap_or(""),
+        tx.noop_count.unwrap_or(0),
+        tx.is_canceled.unwrap_or(false),
+    )
+}
+
 /// `current` with the payload fields of an `eth_getTransactionByHash` result.
 /// Addresses equal to a stored one (ignoring case) keep the stored spelling, so
 /// NOOP detection (`to == from`) still works. Signature and raw bytes belong to
@@ -748,7 +777,8 @@ where
                     .update_transaction_status_if_needed(tx, TransactionStatus::Submitted, None)
                     .await;
             }
-            self.send_transaction_submit_job(&tx).await?;
+            self.queue_recovery_job(&tx, RecoveryJobKind::Submit)
+                .await?;
         }
 
         self.update_transaction_status_if_needed(tx, TransactionStatus::Submitted, None)
@@ -899,7 +929,8 @@ where
             return Ok(noop_tx);
         }
 
-        self.send_transaction_resubmit_job(&tx).await?;
+        self.queue_recovery_job(&tx, RecoveryJobKind::Resubmit)
+            .await?;
         Ok(tx)
     }
 
@@ -1816,11 +1847,12 @@ where
             );
 
             // Reuse the stored bytes until the price timer is due.
-            if self.should_resubmit(&tx).await? {
-                self.send_transaction_resubmit_job(&tx).await?;
+            let kind = if self.should_resubmit(&tx).await? {
+                RecoveryJobKind::Resubmit
             } else {
-                self.send_transaction_submit_job(&tx).await?;
-            }
+                RecoveryJobKind::Submit
+            };
+            self.queue_recovery_job(&tx, kind).await?;
         }
 
         self.update_transaction_status_if_needed(tx, TransactionStatus::Sent, None)
@@ -1846,17 +1878,12 @@ where
         tx_nonce > on_chain_nonce && self.is_arbitrum_network(tx).await
     }
 
-    /// Queues the resubmit job that signs and sends a NOOP replacement. On Arbitrum, a
-    /// NOOP that no node has accepted (`Sent`, or `Submitted` with unsent bytes) above
-    /// the chain head would be rejected: it stays persisted and is sent by the chain
-    /// link, or by a later status check once it is the head. The gap check schedules
-    /// the nonce health job when no record fills a nonce below it, so a deferred NOOP
-    /// cannot wait on a slot nothing will send. Other networks always get the job; a
-    /// failed nonce read also sends it.
-    pub(super) async fn send_noop_resubmit_job(
+    /// Returns `true` when an unsent NOOP on Arbitrum is above the chain head and
+    /// must stay deferred (after checking for any nonce gap below it).
+    async fn should_defer_noop_on_arbitrum(
         &self,
         tx: &TransactionRepoModel,
-    ) -> Result<(), TransactionError> {
+    ) -> Result<bool, TransactionError> {
         let has_nonce = tx
             .network_data
             .get_evm_transaction_data()
@@ -1871,10 +1898,79 @@ where
                     has_gap = check.is_some_and(|c| c.has_gap),
                     "unsent NOOP is above the chain head on Arbitrum; deferring resubmit"
                 );
-                return Ok(());
+                return Ok(true);
             }
         }
-        self.send_transaction_resubmit_job(tx).await
+        Ok(false)
+    }
+
+    /// Claims the per-transaction recovery slot and enqueues a recovery job.
+    ///
+    /// Enforces a minimum interval of `EVM_RESEND_TIMEOUT_SECONDS` between
+    /// status-check recovery jobs for the same payload state across all instances.
+    /// If enqueueing fails, the slot is released (token-checked) so the next check
+    /// can retry immediately.
+    async fn queue_recovery_job(
+        &self,
+        tx: &TransactionRepoModel,
+        kind: RecoveryJobKind,
+    ) -> Result<(), TransactionError> {
+        let slot_key = recovery_slot_key(tx);
+        let ttl_ms = get_evm_resend_timeout().num_milliseconds().max(0) as u64;
+        let Some(token) = self
+            .transaction_repository()
+            .try_claim_recovery_slot(&slot_key, ttl_ms)
+            .await?
+        else {
+            debug!(
+                tx_id = %tx.id,
+                relayer_id = %tx.relayer_id,
+                kind = ?kind,
+                "skipping recovery job; minimum interval not elapsed"
+            );
+            return Ok(());
+        };
+
+        let enqueue_result = match kind {
+            RecoveryJobKind::Submit => self.send_transaction_submit_job(tx).await,
+            RecoveryJobKind::Resubmit => self.send_transaction_resubmit_job(tx).await,
+        };
+
+        if let Err(enqueue_err) = enqueue_result {
+            if let Err(release_err) = self
+                .transaction_repository()
+                .release_recovery_slot(&slot_key, &token)
+                .await
+            {
+                warn!(
+                    tx_id = %tx.id,
+                    error = %release_err,
+                    "failed to release recovery slot after enqueue error"
+                );
+            }
+            return Err(enqueue_err);
+        }
+
+        Ok(())
+    }
+
+    /// Queues the resubmit job that signs and sends a NOOP replacement, enforcing
+    /// both the Arbitrum head gate and the per-transaction minimum recovery interval.
+    ///
+    /// On Arbitrum, a NOOP that no node has accepted (`Sent`, or `Submitted` with
+    /// unsent bytes) above the chain head would be rejected: it stays persisted and
+    /// is sent by the chain link, or by a later status check once it is the head.
+    /// The gap check schedules the nonce health job when no record fills a nonce
+    /// below it, so a deferred NOOP cannot wait on a slot nothing will send. Other
+    /// networks always get the job; a failed nonce read also sends it.
+    pub(super) async fn send_noop_resubmit_job(
+        &self,
+        tx: &TransactionRepoModel,
+    ) -> Result<(), TransactionError> {
+        if self.should_defer_noop_on_arbitrum(tx).await? {
+            return Ok(());
+        }
+        self.queue_recovery_job(tx, RecoveryJobKind::Resubmit).await
     }
 
     /// Arbitrum head gate for bytes no node has accepted (`Sent`, or `Submitted`
@@ -2160,8 +2256,8 @@ pub(super) mod tests {
             TransactionStatus, U256,
         },
         repositories::{
-            MockNetworkRepository, MockRelayerRepository, MockTransactionCounterTrait,
-            MockTransactionRepository,
+            InMemoryTransactionRepository, MockNetworkRepository, MockRelayerRepository,
+            MockTransactionCounterTrait, MockTransactionRepository, TransactionRepository,
         },
         services::{provider::MockEvmProviderTrait, signer::MockSigner},
     };
@@ -2204,11 +2300,24 @@ pub(super) mod tests {
                     }))
                 })
             });
+        let recovery_slots = Arc::new(InMemoryTransactionRepository::new());
+        let mut tx_repo = MockTransactionRepository::new();
+        let slots = recovery_slots.clone();
+        tx_repo
+            .expect_try_claim_recovery_slot()
+            .returning(move |key, ttl_ms| {
+                futures::executor::block_on(slots.try_claim_recovery_slot(key, ttl_ms))
+            });
+        tx_repo
+            .expect_release_recovery_slot()
+            .returning(move |key, token| {
+                futures::executor::block_on(recovery_slots.release_recovery_slot(key, token))
+            });
         TestMocks {
             provider,
             relayer_repo: MockRelayerRepository::new(),
             network_repo: MockNetworkRepository::new(),
-            tx_repo: MockTransactionRepository::new(),
+            tx_repo,
             job_producer: MockJobProducerTrait::new(),
             signer: MockSigner::new(),
             counter: MockTransactionCounterTrait::new(),
@@ -6854,7 +6963,8 @@ pub(super) mod tests {
         // ---------------------------------------------------------------- C1
 
         /// C1: the regular (unhinted) status check never marks Failed, even when the
-        /// nonce is consumed and no receipt is visible. It resubmits instead.
+        /// nonce is consumed and no receipt is visible. Back-to-back checks within the
+        /// minimum recovery interval queue only one resubmit job.
         #[tokio::test]
         async fn c1_unhinted_check_never_fails_on_consumed_nonce() {
             let tx = stuck_tx(&["0xh1"], Duration::minutes(4));
@@ -6869,7 +6979,7 @@ pub(super) mod tests {
                 assert_eq!(out.status, TransactionStatus::Submitted);
             }
             assert_eq!(c.failed_writes.load(Ordering::SeqCst), 0);
-            assert_eq!(c.resubmit_jobs.load(Ordering::SeqCst), 3);
+            assert_eq!(c.resubmit_jobs.load(Ordering::SeqCst), 1);
         }
 
         /// The first hinted check starts the block window without a resubmit.
@@ -6941,6 +7051,29 @@ pub(super) mod tests {
             assert_eq!(c.failed_writes.load(Ordering::SeqCst), 0);
             let after = state.lock().unwrap().clone();
             assert_eq!(after.hashes.len(), 2, "one saved resubmit payload");
+        }
+
+        /// Unsent record with a lagging read node: probing the stored bytes gets
+        /// "nonce too low" without repricing (`priced_at` stays old) and schedules a
+        /// hinted status job. The recovery-slot minimum interval breaks the cycle so
+        /// the live status job pool stays bounded instead of doubling every round.
+        #[tokio::test]
+        async fn c2_unsent_nonce_too_low_pool_bounded_when_reconcile_defers() {
+            let mut tx = stuck_tx(&["0xh1"], Duration::minutes(4));
+            tx.sent_at = None;
+            tx.priced_at = Some((Utc::now() - Duration::minutes(4)).to_rfc3339());
+            if let NetworkTransactionData::Evm(ref mut data) = tx.network_data {
+                data.raw = Some(vec![1, 2, 3]);
+            }
+            let (evm, state, c) = lagging_pool(tx, TX_NONCE);
+
+            let sizes = simulate(&evm, &state, &c, 5).await;
+            assert_eq!(sizes, vec![2, 2, 2, 2, 2], "no fan-out on unsent probe");
+            assert_eq!(c.resubmit_jobs.load(Ordering::SeqCst), 1);
+            assert_eq!(c.hinted_status_jobs.load(Ordering::SeqCst), 1);
+            assert_eq!(c.failed_writes.load(Ordering::SeqCst), 0);
+            let after = state.lock().unwrap().clone();
+            assert_eq!(after.hashes, vec!["0xh1".to_string()]);
         }
 
         // ---------------------------------------------------------------- C3

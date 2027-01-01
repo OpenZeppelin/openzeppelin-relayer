@@ -298,6 +298,29 @@ pub trait TransactionRepository: Repository<TransactionRepoModel, String> {
         key: &str,
         tx_id: &str,
     ) -> Result<bool, RepositoryError>;
+
+    /// Attempts to claim a per-transaction recovery-enqueue cooldown slot for
+    /// `ttl_ms` milliseconds.
+    ///
+    /// Uses atomic set-if-absent semantics so concurrent status checks across
+    /// instances cannot queue duplicate recovery jobs within the minimum interval.
+    /// Returns `Ok(Some(token))` if this caller claimed the slot, or `Ok(None)` if
+    /// another caller already holds it.
+    async fn try_claim_recovery_slot(
+        &self,
+        key: &str,
+        ttl_ms: u64,
+    ) -> Result<Option<String>, RepositoryError> {
+        let _ = (key, ttl_ms);
+        Ok(Some(String::new()))
+    }
+
+    /// Releases a previously claimed recovery-enqueue slot only if `token` still
+    /// owns it (for example after a failed queue enqueue).
+    async fn release_recovery_slot(&self, key: &str, token: &str) -> Result<bool, RepositoryError> {
+        let _ = (key, token);
+        Ok(false)
+    }
 }
 
 #[cfg(test)]
@@ -335,6 +358,8 @@ mockall::mock! {
       async fn reserve_idempotency_key(&self, relayer_id: &str, key: &str, record: &IdempotencyRecord, ttl_seconds: u64) -> Result<bool, RepositoryError>;
       async fn get_idempotency_record(&self, relayer_id: &str, key: &str) -> Result<Option<IdempotencyRecord>, RepositoryError>;
       async fn release_idempotency_key_if_unused(&self, relayer_id: &str, key: &str, tx_id: &str) -> Result<bool, RepositoryError>;
+      async fn try_claim_recovery_slot(&self, key: &str, ttl_ms: u64) -> Result<Option<String>, RepositoryError>;
+      async fn release_recovery_slot(&self, key: &str, token: &str) -> Result<bool, RepositoryError>;
       async fn update_network_data(&self, tx_id: String, network_data: NetworkTransactionData) -> Result<TransactionRepoModel, RepositoryError>;
       async fn set_sent_at(&self, tx_id: String, sent_at: String) -> Result<TransactionRepoModel, RepositoryError>;
       async fn increment_status_check_failures(&self, tx_id: String) -> Result<TransactionRepoModel, RepositoryError>;
@@ -776,6 +801,32 @@ impl TransactionRepository for TransactionRepositoryStorage {
             TransactionRepositoryStorage::Redis(repo) => {
                 repo.release_idempotency_key_if_unused(relayer_id, key, tx_id)
                     .await
+            }
+        }
+    }
+
+    async fn try_claim_recovery_slot(
+        &self,
+        key: &str,
+        ttl_ms: u64,
+    ) -> Result<Option<String>, RepositoryError> {
+        match self {
+            TransactionRepositoryStorage::InMemory(repo) => {
+                repo.try_claim_recovery_slot(key, ttl_ms).await
+            }
+            TransactionRepositoryStorage::Redis(repo) => {
+                repo.try_claim_recovery_slot(key, ttl_ms).await
+            }
+        }
+    }
+
+    async fn release_recovery_slot(&self, key: &str, token: &str) -> Result<bool, RepositoryError> {
+        match self {
+            TransactionRepositoryStorage::InMemory(repo) => {
+                repo.release_recovery_slot(key, token).await
+            }
+            TransactionRepositoryStorage::Redis(repo) => {
+                repo.release_recovery_slot(key, token).await
             }
         }
     }
