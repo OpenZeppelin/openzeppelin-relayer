@@ -1596,8 +1596,12 @@ mod signed_xdr_tests {
             let relayer = create_test_relayer();
             let mut mocks = default_test_mocks();
 
-            // Sequence counter must NOT be touched for pre-signed SignedXdr.
+            // Sequence counter must NOT be touched during prepare for pre-signed SignedXdr:
+            // raising the counter before RPC acceptance would leave it ahead of the chain if
+            // submission fails. Once accepted (PENDING/DUPLICATE), submit_core raises the floor
+            // via sync_floor.
             mocks.counter.expect_get_and_increment().times(0);
+            mocks.counter.expect_sync_floor().times(0);
 
             mocks
                 .signer

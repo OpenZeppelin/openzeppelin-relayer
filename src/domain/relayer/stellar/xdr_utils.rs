@@ -58,6 +58,29 @@ pub fn extract_source_account(envelope: &TransactionEnvelope) -> Result<String> 
     muxed_account_to_string(muxed_account)
 }
 
+/// Extract the inner transaction's underlying Ed25519 source account (`G...`) and sequence number.
+///
+/// For fee-bump envelopes, this inspects the wrapped inner transaction rather than the outer
+/// `fee_source`, and resolves muxed inner accounts (`M...`) to their underlying `G...` address.
+pub fn extract_inner_source_and_sequence(envelope: &TransactionEnvelope) -> Result<(String, i64)> {
+    match envelope {
+        TransactionEnvelope::TxV0(e) => {
+            let pk = PublicKey(e.tx.source_account_ed25519.0);
+            Ok((format!("{pk}"), e.tx.seq_num.0))
+        }
+        TransactionEnvelope::Tx(TransactionV1Envelope { tx, .. }) => {
+            Ok((muxed_account_to_string(&tx.source_account)?, tx.seq_num.0))
+        }
+        TransactionEnvelope::TxFeeBump(FeeBumpTransactionEnvelope { tx, .. }) => {
+            let FeeBumpTransactionInnerTx::Tx(inner) = &tx.inner_tx;
+            Ok((
+                muxed_account_to_string(&inner.tx.source_account)?,
+                inner.tx.seq_num.0,
+            ))
+        }
+    }
+}
+
 /// Validate that the source account of a transaction matches the expected account
 pub fn validate_source_account(envelope: &TransactionEnvelope, expected: &str) -> Result<()> {
     let source = extract_source_account(envelope)?;
@@ -526,6 +549,60 @@ mod tests {
             err.to_string()
                 .contains("Cannot fee-bump a fee-bump transaction"),
             "Unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_extract_inner_source_and_sequence_all_envelope_types() {
+        // V1 envelope
+        let mut v1 = create_signed_v1_envelope(TEST_PK, TEST_PK_2);
+        update_xdr_sequence(&mut v1, 42).unwrap();
+        assert_eq!(
+            extract_inner_source_and_sequence(&v1).unwrap(),
+            (TEST_PK.to_string(), 42)
+        );
+
+        // Fee-bump wrapping distinct inner source -> returns inner source & sequence, not fee_source
+        let fb_distinct = build_fee_bump_envelope(v1.clone(), TEST_PK_2, 10_000_000).unwrap();
+        assert_eq!(
+            extract_inner_source_and_sequence(&fb_distinct).unwrap(),
+            (TEST_PK.to_string(), 42)
+        );
+
+        // Fee-bump wrapping muxed inner source -> resolves muxed M... to underlying G...
+        let pk = PublicKey::from_string(TEST_PK).unwrap();
+        let muxed_addr = StrkeyMuxedAccount {
+            ed25519: pk.0,
+            id: 99,
+        }
+        .to_string();
+        let mut muxed_v1 = create_signed_v1_envelope(TEST_PK, TEST_PK_2);
+        if let TransactionEnvelope::Tx(ref mut env) = muxed_v1 {
+            env.tx.source_account = string_to_muxed_account(&muxed_addr).unwrap();
+            env.tx.seq_num = SequenceNumber(77);
+        }
+        let fb_muxed = build_fee_bump_envelope(muxed_v1, TEST_PK, 10_000_000).unwrap();
+        assert_eq!(
+            extract_inner_source_and_sequence(&fb_muxed).unwrap(),
+            (TEST_PK.to_string(), 77)
+        );
+
+        // V0 envelope
+        let v0 = TransactionEnvelope::TxV0(TransactionV0Envelope {
+            tx: TransactionV0 {
+                source_account_ed25519: Uint256(pk.0),
+                fee: 100,
+                seq_num: SequenceNumber(123),
+                time_bounds: None,
+                memo: Memo::None,
+                operations: VecM::default(),
+                ext: stellar_xdr::TransactionV0Ext::V0,
+            },
+            signatures: VecM::default(),
+        });
+        assert_eq!(
+            extract_inner_source_and_sequence(&v0).unwrap(),
+            (TEST_PK.to_string(), 123)
         );
     }
 
