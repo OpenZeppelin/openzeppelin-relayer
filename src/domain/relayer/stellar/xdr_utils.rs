@@ -58,6 +58,29 @@ pub fn extract_source_account(envelope: &TransactionEnvelope) -> Result<String> 
     muxed_account_to_string(muxed_account)
 }
 
+/// Extract the inner transaction's underlying Ed25519 source account (`G...`) and sequence number.
+///
+/// For fee-bump envelopes, this inspects the wrapped inner transaction rather than the outer
+/// `fee_source`, and resolves muxed inner accounts (`M...`) to their underlying `G...` address.
+pub fn extract_inner_source_and_sequence(envelope: &TransactionEnvelope) -> Result<(String, i64)> {
+    match envelope {
+        TransactionEnvelope::TxV0(e) => {
+            let pk = PublicKey(e.tx.source_account_ed25519.0);
+            Ok((format!("{pk}"), e.tx.seq_num.0))
+        }
+        TransactionEnvelope::Tx(TransactionV1Envelope { tx, .. }) => {
+            Ok((muxed_account_to_string(&tx.source_account)?, tx.seq_num.0))
+        }
+        TransactionEnvelope::TxFeeBump(FeeBumpTransactionEnvelope { tx, .. }) => {
+            let FeeBumpTransactionInnerTx::Tx(inner) = &tx.inner_tx;
+            Ok((
+                muxed_account_to_string(&inner.tx.source_account)?,
+                inner.tx.seq_num.0,
+            ))
+        }
+    }
+}
+
 /// Validate that the source account of a transaction matches the expected account
 pub fn validate_source_account(envelope: &TransactionEnvelope, expected: &str) -> Result<()> {
     let source = extract_source_account(envelope)?;
@@ -71,7 +94,13 @@ pub fn validate_source_account(envelope: &TransactionEnvelope, expected: &str) -
     Ok(())
 }
 
-/// Build a fee-bump transaction envelope
+/// Build a fee-bump transaction envelope.
+///
+/// Per Stellar CAP-0015, `fee_source` may match the inner transaction's source account
+/// (for example, wrapping a pre-signed multi-party transaction where the relayer is also
+/// the inner source). Policies that forbid self-sourced inner transactions (such as
+/// `StellarFeePaymentStrategy::User` gasless mode) enforce that restriction separately
+/// in `StellarTransactionValidator::validate_source_account_not_relayer`.
 pub fn build_fee_bump_envelope(
     inner_envelope: TransactionEnvelope,
     fee_source: &str,
@@ -80,14 +109,6 @@ pub fn build_fee_bump_envelope(
     // Validate that the inner transaction is signed
     if !is_signed(&inner_envelope) {
         return Err(eyre!("Inner transaction must be signed before fee-bumping"));
-    }
-
-    // Extract inner transaction source to ensure it's different from fee source
-    let inner_source = extract_source_account(&inner_envelope)?;
-    if inner_source == fee_source {
-        return Err(eyre!(
-            "Fee-bump source cannot be the same as inner transaction source"
-        ));
     }
 
     // Convert fee source to MuxedAccount
@@ -444,17 +465,144 @@ mod tests {
     }
 
     #[test]
-    fn test_fee_bump_requires_different_source() {
-        // This test should fail when trying to fee-bump with same source as inner tx
-        let signed_xdr = get_signed_xdr();
-        let inner_envelope = parse_transaction_xdr(&signed_xdr, true).unwrap();
+    fn test_build_fee_bump_envelope_allows_same_source_as_inner() {
+        // Per CAP-0015, fee_source may equal the inner transaction source (e.g., co-signed
+        // multi-party transaction where the relayer is also the inner source).
+        let mut inner_envelope = create_simple_v1_envelope(TEST_PK, TEST_PK_2);
+        let sig_user = dummy_signature_with_hint([0x11, 0x22, 0x33, 0x44]);
+        let sig_relayer = dummy_signature_with_hint([0x55, 0x66, 0x77, 0x88]);
+        add_signatures_to_envelope(
+            &mut inner_envelope,
+            vec![sig_user.clone(), sig_relayer.clone()],
+        );
         let inner_source = extract_source_account(&inner_envelope).unwrap();
         let max_fee = 10_000_000;
 
-        let result = build_fee_bump_envelope(inner_envelope, &inner_source, max_fee);
+        let fee_bump_envelope = build_fee_bump_envelope(inner_envelope, &inner_source, max_fee)
+            .expect("CAP-0015 allows fee-bump source equal to inner transaction source");
+        assert!(is_fee_bump(&fee_bump_envelope));
+
+        match fee_bump_envelope {
+            TransactionEnvelope::TxFeeBump(fb) => {
+                assert_eq!(
+                    muxed_account_to_string(&fb.tx.fee_source).unwrap(),
+                    inner_source
+                );
+                assert_eq!(fb.tx.fee, max_fee);
+                assert!(fb.signatures.is_empty());
+
+                let FeeBumpTransactionInnerTx::Tx(inner) = fb.tx.inner_tx;
+                assert_eq!(
+                    muxed_account_to_string(&inner.tx.source_account).unwrap(),
+                    inner_source
+                );
+                assert_eq!(inner.signatures.as_slice(), &[sig_user, sig_relayer]);
+            }
+            other => panic!("Expected TxFeeBump envelope, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_build_fee_bump_envelope_same_source_v0_preserves_signatures() {
+        let mut v0_envelope = create_simple_v0_envelope(TEST_PK, TEST_PK_2);
+        let sig1 = dummy_signature_with_hint([0x01, 0x02, 0x03, 0x04]);
+        let sig2 = dummy_signature_with_hint([0x05, 0x06, 0x07, 0x08]);
+        add_signatures_to_envelope(&mut v0_envelope, vec![sig1.clone(), sig2.clone()]);
+
+        let fee_bump_envelope = build_fee_bump_envelope(v0_envelope, TEST_PK, 5_000_000)
+            .expect("V0 inner tx with same source should upgrade cleanly into fee-bump");
+
+        match fee_bump_envelope {
+            TransactionEnvelope::TxFeeBump(fb) => {
+                assert_eq!(muxed_account_to_string(&fb.tx.fee_source).unwrap(), TEST_PK);
+                let FeeBumpTransactionInnerTx::Tx(inner) = fb.tx.inner_tx;
+                assert_eq!(
+                    muxed_account_to_string(&inner.tx.source_account).unwrap(),
+                    TEST_PK
+                );
+                assert_eq!(inner.signatures.as_slice(), &[sig1, sig2]);
+            }
+            other => panic!("Expected TxFeeBump envelope, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_build_fee_bump_envelope_same_source_rejects_unsigned_inner() {
+        let unsigned_inner = create_simple_v1_envelope(TEST_PK, TEST_PK_2);
+        let err = build_fee_bump_envelope(unsigned_inner, TEST_PK, 10_000_000)
+            .expect_err("Unsigned inner transaction must be rejected");
         assert!(
-            result.is_err(),
-            "Should fail when fee-bump source equals inner source"
+            err.to_string().contains("Inner transaction must be signed"),
+            "Unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_build_fee_bump_envelope_rejects_nested_fee_bump() {
+        let inner = create_signed_v1_envelope(TEST_PK, TEST_PK_2);
+        let mut outer = build_fee_bump_envelope(inner, TEST_PK, 10_000_000).unwrap();
+        attach_signatures_to_envelope(&mut outer, vec![dummy_signature()]).unwrap();
+
+        let err = build_fee_bump_envelope(outer, TEST_PK, 20_000_000)
+            .expect_err("Nested fee-bump must be rejected");
+        assert!(
+            err.to_string()
+                .contains("Cannot fee-bump a fee-bump transaction"),
+            "Unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_extract_inner_source_and_sequence_all_envelope_types() {
+        // V1 envelope
+        let mut v1 = create_signed_v1_envelope(TEST_PK, TEST_PK_2);
+        update_xdr_sequence(&mut v1, 42).unwrap();
+        assert_eq!(
+            extract_inner_source_and_sequence(&v1).unwrap(),
+            (TEST_PK.to_string(), 42)
+        );
+
+        // Fee-bump wrapping distinct inner source -> returns inner source & sequence, not fee_source
+        let fb_distinct = build_fee_bump_envelope(v1.clone(), TEST_PK_2, 10_000_000).unwrap();
+        assert_eq!(
+            extract_inner_source_and_sequence(&fb_distinct).unwrap(),
+            (TEST_PK.to_string(), 42)
+        );
+
+        // Fee-bump wrapping muxed inner source -> resolves muxed M... to underlying G...
+        let pk = PublicKey::from_string(TEST_PK).unwrap();
+        let muxed_addr = StrkeyMuxedAccount {
+            ed25519: pk.0,
+            id: 99,
+        }
+        .to_string();
+        let mut muxed_v1 = create_signed_v1_envelope(TEST_PK, TEST_PK_2);
+        if let TransactionEnvelope::Tx(ref mut env) = muxed_v1 {
+            env.tx.source_account = string_to_muxed_account(&muxed_addr).unwrap();
+            env.tx.seq_num = SequenceNumber(77);
+        }
+        let fb_muxed = build_fee_bump_envelope(muxed_v1, TEST_PK, 10_000_000).unwrap();
+        assert_eq!(
+            extract_inner_source_and_sequence(&fb_muxed).unwrap(),
+            (TEST_PK.to_string(), 77)
+        );
+
+        // V0 envelope
+        let v0 = TransactionEnvelope::TxV0(TransactionV0Envelope {
+            tx: TransactionV0 {
+                source_account_ed25519: Uint256(pk.0),
+                fee: 100,
+                seq_num: SequenceNumber(123),
+                time_bounds: None,
+                memo: Memo::None,
+                operations: VecM::default(),
+                ext: stellar_xdr::TransactionV0Ext::V0,
+            },
+            signatures: VecM::default(),
+        });
+        assert_eq!(
+            extract_inner_source_and_sequence(&v0).unwrap(),
+            (TEST_PK.to_string(), 123)
         );
     }
 

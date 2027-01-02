@@ -15,12 +15,15 @@ use crate::{
         STELLAR_FAST_RESUBMIT_BASE_DELAY_SECONDS, STELLAR_INSUFFICIENT_FEE_MAX_RETRIES,
         STELLAR_TRY_AGAIN_LATER_FAST_RETRIES,
     },
-    domain::transaction::stellar::prepare::common::send_submit_transaction_job,
+    domain::{
+        extract_inner_source_and_sequence,
+        transaction::stellar::prepare::common::send_submit_transaction_job,
+    },
     jobs::JobProducerTrait,
     metrics::{STELLAR_SUBMISSION_FAILURES, TRANSACTIONS_INSUFFICIENT_FEE},
     models::{
-        NetworkTransactionData, RelayerRepoModel, TransactionError, TransactionRepoModel,
-        TransactionStatus, TransactionUpdateRequest,
+        NetworkTransactionData, RelayerRepoModel, StellarTransactionData, TransactionError,
+        TransactionInput, TransactionRepoModel, TransactionStatus, TransactionUpdateRequest,
     },
     repositories::{Repository, TransactionCounterTrait, TransactionRepository},
     services::{
@@ -133,6 +136,18 @@ where
                         "transaction already submitted (DUPLICATE status)"
                     );
                 }
+
+                // When a pre-signed SignedXdr uses the relayer as its inner source, the prepare
+                // path intentionally skips counter allocation. Once the RPC accepts the envelope,
+                // raise the counter floor past the consumed inner sequence so the next
+                // Operations/UnsignedXdr allocation does not collide with it.
+                self.advance_counter_for_same_source_signed_xdr(
+                    &tx.id,
+                    &stellar_data,
+                    &tx_envelope,
+                )
+                .await;
+
                 let tx_hash_hex = response.hash.clone();
                 let updated_stellar_data = stellar_data.with_hash(tx_hash_hex.clone());
 
@@ -523,6 +538,83 @@ where
         // a pointless queue retry (the defensive is_final_state check at the
         // top of submit_transaction_impl would short-circuit anyway).
         Ok(failed_tx)
+    }
+
+    /// Advance the relayer's monotonic sequence counter floor after a pre-signed
+    /// `SignedXdr` transaction whose inner source is the relayer itself is accepted
+    /// by the RPC (`PENDING` or `DUPLICATE`).
+    ///
+    /// Best-effort: counter errors are logged and ignored so a transient store failure
+    /// never prevents persisting an already-accepted transaction as `Submitted`.
+    async fn advance_counter_for_same_source_signed_xdr(
+        &self,
+        tx_id: &str,
+        stellar_data: &StellarTransactionData,
+        tx_envelope: &stellar_xdr::TransactionEnvelope,
+    ) {
+        if !matches!(
+            stellar_data.transaction_input,
+            TransactionInput::SignedXdr { .. }
+        ) {
+            return;
+        }
+
+        let (inner_source, inner_seq) = match extract_inner_source_and_sequence(tx_envelope) {
+            Ok(extracted) => extracted,
+            Err(error) => {
+                warn!(
+                    tx_id = %tx_id,
+                    relayer_id = %self.relayer().id,
+                    error = %error,
+                    "failed to extract inner source/sequence from accepted SignedXdr envelope"
+                );
+                return;
+            }
+        };
+
+        if inner_source != self.relayer().address {
+            return;
+        }
+
+        let Some(next_usable_seq) = u64::try_from(inner_seq)
+            .ok()
+            .and_then(|seq| seq.checked_add(1))
+        else {
+            warn!(
+                tx_id = %tx_id,
+                relayer_id = %self.relayer().id,
+                inner_sequence = inner_seq,
+                "skipping sequence counter floor advance for out-of-range SignedXdr sequence"
+            );
+            return;
+        };
+
+        match self
+            .transaction_counter_service()
+            .sync_floor(&self.relayer().id, &self.relayer().address, next_usable_seq)
+            .await
+        {
+            Ok(effective_seq) => {
+                debug!(
+                    tx_id = %tx_id,
+                    relayer_id = %self.relayer().id,
+                    inner_sequence = inner_seq,
+                    next_usable_seq,
+                    effective_seq,
+                    "advanced relayer sequence counter floor after same-source SignedXdr acceptance"
+                );
+            }
+            Err(error) => {
+                warn!(
+                    tx_id = %tx_id,
+                    relayer_id = %self.relayer().id,
+                    inner_sequence = inner_seq,
+                    next_usable_seq,
+                    error = %error,
+                    "failed to advance relayer sequence counter floor after same-source SignedXdr acceptance"
+                );
+            }
+        }
     }
 
     /// Resubmit transaction - delegates to submit_transaction_impl
@@ -2370,6 +2462,334 @@ mod tests {
             let returned_tx = res.unwrap();
             // Reloaded state reflects the concurrent writer's update
             assert_eq!(returned_tx.status, TransactionStatus::Submitted);
+        }
+
+        fn build_signed_fee_bump_xdr(
+            inner_source: &str,
+            fee_source: &str,
+            inner_seq: i64,
+        ) -> (String, String) {
+            use crate::domain::{
+                attach_signatures_to_envelope, build_fee_bump_envelope, string_to_muxed_account,
+                update_xdr_sequence,
+            };
+            use stellar_xdr::{Limits, TransactionEnvelope};
+
+            let mut inner = create_signed_v1_envelope(TEST_PK, TEST_PK_2);
+            if let TransactionEnvelope::Tx(ref mut env) = inner {
+                env.tx.source_account = string_to_muxed_account(inner_source).unwrap();
+            }
+            update_xdr_sequence(&mut inner, inner_seq).unwrap();
+            let inner_xdr = inner.to_xdr_base64(Limits::none()).unwrap();
+
+            let mut fb = build_fee_bump_envelope(inner, fee_source, 1_000_000).unwrap();
+            attach_signatures_to_envelope(&mut fb, vec![dummy_signature()]).unwrap();
+            let fb_xdr = fb.to_xdr_base64(Limits::none()).unwrap();
+            (inner_xdr, fb_xdr)
+        }
+
+        #[tokio::test]
+        async fn submit_same_source_signed_xdr_pending_advances_counter_floor() {
+            let relayer = create_test_relayer();
+            let relayer_id = relayer.id.clone();
+            let relayer_addr = relayer.address.clone();
+            let mut mocks = default_test_mocks();
+
+            let response = create_send_tx_response(
+                "PENDING",
+                "0101010101010101010101010101010101010101010101010101010101010101",
+            );
+            mocks
+                .provider
+                .expect_send_transaction_with_status()
+                .times(1)
+                .returning(move |_| {
+                    let r = response.clone();
+                    Box::pin(async move { Ok(r) })
+                });
+
+            mocks
+                .counter
+                .expect_sync_floor()
+                .withf(move |rid, addr, floor| {
+                    rid == relayer_id && addr == relayer_addr && *floor == 43
+                })
+                .times(1)
+                .returning(|_, _, floor| Box::pin(async move { Ok(floor) }));
+
+            mocks
+                .tx_repo
+                .expect_partial_update()
+                .withf(|_, upd| upd.status == Some(TransactionStatus::Submitted))
+                .times(1)
+                .returning(|id, upd| {
+                    let mut tx = create_test_transaction("relayer-1");
+                    tx.id = id;
+                    tx.status = upd.status.unwrap();
+                    Ok::<_, RepositoryError>(tx)
+                });
+
+            mocks
+                .job_producer
+                .expect_produce_send_notification_job()
+                .times(1)
+                .returning(|_, _| Box::pin(async { Ok(()) }));
+
+            let (inner_xdr, fb_xdr) =
+                build_signed_fee_bump_xdr(&relayer.address, &relayer.address, 42);
+            let handler = make_stellar_tx_handler(relayer.clone(), mocks);
+            let mut tx = create_test_transaction(&relayer.id);
+            tx.status = TransactionStatus::Sent;
+            if let NetworkTransactionData::Stellar(ref mut d) = tx.network_data {
+                d.transaction_input = TransactionInput::SignedXdr {
+                    xdr: inner_xdr,
+                    max_fee: 1_000_000,
+                };
+                d.signed_envelope_xdr = Some(fb_xdr);
+            }
+
+            let res = handler.submit_transaction_impl(tx).await.unwrap();
+            assert_eq!(res.status, TransactionStatus::Submitted);
+        }
+
+        #[tokio::test]
+        async fn submit_same_source_muxed_signed_xdr_duplicate_advances_counter_floor() {
+            use stellar_strkey::ed25519::{MuxedAccount as StrkeyMuxedAccount, PublicKey};
+
+            let relayer = create_test_relayer();
+            let relayer_id = relayer.id.clone();
+            let relayer_addr = relayer.address.clone();
+            let pk = PublicKey::from_string(&relayer.address).unwrap();
+            let muxed_relayer_addr = StrkeyMuxedAccount {
+                ed25519: pk.0,
+                id: 7,
+            }
+            .to_string();
+
+            let mut mocks = default_test_mocks();
+
+            let response = create_send_tx_response(
+                "DUPLICATE",
+                "0202020202020202020202020202020202020202020202020202020202020202",
+            );
+            mocks
+                .provider
+                .expect_send_transaction_with_status()
+                .times(1)
+                .returning(move |_| {
+                    let r = response.clone();
+                    Box::pin(async move { Ok(r) })
+                });
+
+            mocks
+                .counter
+                .expect_sync_floor()
+                .withf(move |rid, addr, floor| {
+                    rid == relayer_id && addr == relayer_addr && *floor == 78
+                })
+                .times(1)
+                .returning(|_, _, floor| Box::pin(async move { Ok(floor) }));
+
+            mocks
+                .tx_repo
+                .expect_partial_update()
+                .withf(|_, upd| upd.status == Some(TransactionStatus::Submitted))
+                .times(1)
+                .returning(|id, upd| {
+                    let mut tx = create_test_transaction("relayer-1");
+                    tx.id = id;
+                    tx.status = upd.status.unwrap();
+                    Ok::<_, RepositoryError>(tx)
+                });
+
+            let (inner_xdr, fb_xdr) =
+                build_signed_fee_bump_xdr(&muxed_relayer_addr, &relayer.address, 77);
+            let handler = make_stellar_tx_handler(relayer.clone(), mocks);
+            let mut tx = create_test_transaction(&relayer.id);
+            tx.status = TransactionStatus::Sent;
+            if let NetworkTransactionData::Stellar(ref mut d) = tx.network_data {
+                d.transaction_input = TransactionInput::SignedXdr {
+                    xdr: inner_xdr,
+                    max_fee: 1_000_000,
+                };
+                d.signed_envelope_xdr = Some(fb_xdr);
+            }
+
+            let res = handler.submit_transaction_impl(tx).await.unwrap();
+            assert_eq!(res.status, TransactionStatus::Submitted);
+        }
+
+        #[tokio::test]
+        async fn submit_other_source_signed_xdr_pending_does_not_advance_counter() {
+            let relayer = create_test_relayer();
+            let mut mocks = default_test_mocks();
+
+            let response = create_send_tx_response(
+                "PENDING",
+                "0303030303030303030303030303030303030303030303030303030303030303",
+            );
+            mocks
+                .provider
+                .expect_send_transaction_with_status()
+                .times(1)
+                .returning(move |_| {
+                    let r = response.clone();
+                    Box::pin(async move { Ok(r) })
+                });
+
+            mocks.counter.expect_sync_floor().times(0);
+
+            mocks
+                .tx_repo
+                .expect_partial_update()
+                .withf(|_, upd| upd.status == Some(TransactionStatus::Submitted))
+                .times(1)
+                .returning(|id, upd| {
+                    let mut tx = create_test_transaction("relayer-1");
+                    tx.id = id;
+                    tx.status = upd.status.unwrap();
+                    Ok::<_, RepositoryError>(tx)
+                });
+
+            mocks
+                .job_producer
+                .expect_produce_send_notification_job()
+                .times(1)
+                .returning(|_, _| Box::pin(async { Ok(()) }));
+
+            let (inner_xdr, fb_xdr) = build_signed_fee_bump_xdr(TEST_PK_2, &relayer.address, 999);
+            let handler = make_stellar_tx_handler(relayer.clone(), mocks);
+            let mut tx = create_test_transaction(&relayer.id);
+            tx.status = TransactionStatus::Sent;
+            if let NetworkTransactionData::Stellar(ref mut d) = tx.network_data {
+                d.transaction_input = TransactionInput::SignedXdr {
+                    xdr: inner_xdr,
+                    max_fee: 1_000_000,
+                };
+                d.signed_envelope_xdr = Some(fb_xdr);
+            }
+
+            let res = handler.submit_transaction_impl(tx).await.unwrap();
+            assert_eq!(res.status, TransactionStatus::Submitted);
+        }
+
+        #[tokio::test]
+        async fn submit_same_source_signed_xdr_try_again_later_does_not_advance_counter() {
+            let relayer = create_test_relayer();
+            let mut mocks = default_test_mocks();
+
+            let response = create_send_tx_response(
+                "TRY_AGAIN_LATER",
+                "0404040404040404040404040404040404040404040404040404040404040404",
+            );
+            mocks
+                .provider
+                .expect_send_transaction_with_status()
+                .times(1)
+                .returning(move |_| {
+                    let r = response.clone();
+                    Box::pin(async move { Ok(r) })
+                });
+
+            mocks.counter.expect_sync_floor().times(0);
+
+            mocks
+                .tx_repo
+                .expect_record_stellar_try_again_later_retry()
+                .times(1)
+                .returning(|id, _| {
+                    let mut tx = create_test_transaction("relayer-1");
+                    tx.id = id;
+                    tx.status = TransactionStatus::Sent;
+                    tx.metadata = Some(TransactionMetadata {
+                        try_again_later_retries: 1,
+                        ..Default::default()
+                    });
+                    Ok::<_, RepositoryError>(tx)
+                });
+
+            mocks
+                .job_producer
+                .expect_produce_submit_transaction_job()
+                .times(1)
+                .returning(|_, _| Box::pin(async { Ok(()) }));
+
+            let (inner_xdr, fb_xdr) =
+                build_signed_fee_bump_xdr(&relayer.address, &relayer.address, 42);
+            let handler = make_stellar_tx_handler(relayer.clone(), mocks);
+            let mut tx = create_test_transaction(&relayer.id);
+            tx.status = TransactionStatus::Sent;
+            if let NetworkTransactionData::Stellar(ref mut d) = tx.network_data {
+                d.transaction_input = TransactionInput::SignedXdr {
+                    xdr: inner_xdr,
+                    max_fee: 1_000_000,
+                };
+                d.signed_envelope_xdr = Some(fb_xdr);
+            }
+
+            let res = handler.submit_transaction_impl(tx).await.unwrap();
+            assert_eq!(res.status, TransactionStatus::Sent);
+        }
+
+        #[tokio::test]
+        async fn submit_same_source_signed_xdr_pending_survives_sync_floor_error() {
+            let relayer = create_test_relayer();
+            let mut mocks = default_test_mocks();
+
+            let response = create_send_tx_response(
+                "PENDING",
+                "0505050505050505050505050505050505050505050505050505050505050505",
+            );
+            mocks
+                .provider
+                .expect_send_transaction_with_status()
+                .times(1)
+                .returning(move |_| {
+                    let r = response.clone();
+                    Box::pin(async move { Ok(r) })
+                });
+
+            mocks
+                .counter
+                .expect_sync_floor()
+                .times(1)
+                .returning(|_, _, _| {
+                    Box::pin(async { Err(RepositoryError::Unknown("redis timeout".to_string())) })
+                });
+
+            mocks
+                .tx_repo
+                .expect_partial_update()
+                .withf(|_, upd| upd.status == Some(TransactionStatus::Submitted))
+                .times(1)
+                .returning(|id, upd| {
+                    let mut tx = create_test_transaction("relayer-1");
+                    tx.id = id;
+                    tx.status = upd.status.unwrap();
+                    Ok::<_, RepositoryError>(tx)
+                });
+
+            mocks
+                .job_producer
+                .expect_produce_send_notification_job()
+                .times(1)
+                .returning(|_, _| Box::pin(async { Ok(()) }));
+
+            let (inner_xdr, fb_xdr) =
+                build_signed_fee_bump_xdr(&relayer.address, &relayer.address, 42);
+            let handler = make_stellar_tx_handler(relayer.clone(), mocks);
+            let mut tx = create_test_transaction(&relayer.id);
+            tx.status = TransactionStatus::Sent;
+            if let NetworkTransactionData::Stellar(ref mut d) = tx.network_data {
+                d.transaction_input = TransactionInput::SignedXdr {
+                    xdr: inner_xdr,
+                    max_fee: 1_000_000,
+                };
+                d.signed_envelope_xdr = Some(fb_xdr);
+            }
+
+            let res = handler.submit_transaction_impl(tx).await.unwrap();
+            assert_eq!(res.status, TransactionStatus::Submitted);
         }
     }
 }
